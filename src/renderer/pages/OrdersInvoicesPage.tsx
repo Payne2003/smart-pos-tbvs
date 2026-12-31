@@ -1,0 +1,606 @@
+import React, { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  Ban,
+  Eye,
+  FileCheck2,
+  Printer,
+  RotateCcw,
+  Search,
+  Truck,
+  Wallet,
+} from 'lucide-react';
+import { api } from '@renderer/lib/api';
+import { useAppStore } from '@renderer/store/appStore';
+import { Badge, Button, Card, Input, Modal, Select } from '@renderer/components/ui/Primitives';
+import { buildReceiptHtml } from '@renderer/lib/print-templates';
+import { formatDateTimeVN, formatVND, toIntVND } from '@shared/utils/vietnamese';
+
+interface OrderDetailRes {
+  order: Record<string, unknown>;
+  items: Array<Record<string, unknown>>;
+  deliveries: Array<Record<string, unknown>>;
+  payments: Array<Record<string, unknown>>;
+  installations: Array<Record<string, unknown>>;
+  returns: Array<Record<string, unknown>>;
+}
+
+export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ mode }) => {
+  const qc = useQueryClient();
+  const { settings, addToast, openPrintPreview, hasPermission } = useAppStore();
+  const docType = mode === 'orders' ? 'sales_order' : 'pos_invoice';
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('');
+  const [selectedId, setSelectedId] = useState<number | null>(null);
+
+  // Batch delivery modal
+  const [deliverOpen, setDeliverOpen] = useState(false);
+  const [deliverQtys, setDeliverQtys] = useState<Record<number, number>>({});
+  const [delConfirmInstall, setDelConfirmInstall] = useState(false);
+  const [delCash, setDelCash] = useState(0);
+  const [delBank, setDelBank] = useState(0);
+  const [delBankConfirmed, setDelBankConfirmed] = useState(false);
+  const [delDueDate, setDelDueDate] = useState('');
+
+  // Return modal
+  const [returnOpen, setReturnOpen] = useState(false);
+  const [retQtys, setRetQtys] = useState<Record<number, number>>({});
+  const [retConds, setRetConds] = useState<Record<number, 'sellable' | 'defective' | 'inspection'>>({});
+  const [retMethod, setRetMethod] = useState<'cash' | 'bank_qr' | 'reduce_debt'>('cash');
+  const [retReason, setRetReason] = useState('');
+
+  // Void & E-Invoice modals
+  const [voidOpen, setVoidOpen] = useState(false);
+  const [voidReason, setVoidReason] = useState('');
+  const [einvoiceOpen, setEinvoiceOpen] = useState(false);
+  const [einvStatus, setEinvStatus] = useState<'not_issued' | 'pending' | 'issued' | 'error'>('issued');
+  const [einvNo, setEinvNo] = useState('');
+  const [einvLookup, setEinvLookup] = useState('');
+
+  const params = new URLSearchParams({ docType, limit: '60' });
+  if (search.trim()) params.set('search', search.trim());
+  if (statusFilter) params.set('status', statusFilter);
+
+  const { data: listRes } = useQuery({
+    queryKey: ['sales-list', params.toString()],
+    queryFn: () => api.get<{ items: Array<Record<string, unknown>>; total: number }>(`/api/sales/orders?${params.toString()}`),
+  });
+  const { data: detail, refetch: refetchDetail } = useQuery({
+    queryKey: ['order-detail', selectedId],
+    queryFn: () => api.get<OrderDetailRes>(`/api/sales/orders/${selectedId}`),
+    enabled: Boolean(selectedId),
+  });
+
+  const handleReprint = async (orderDetail: OrderDetailRes) => {
+    if (!settings) return;
+    const mark = await api.post<{ printCount: number; isReprint: boolean }>(
+      `/api/sales/orders/${orderDetail.order.id}/mark-printed`
+    );
+    const html = buildReceiptHtml({
+      settings,
+      order: orderDetail.order,
+      items: orderDetail.items,
+      isReprint: mark.isReprint,
+      width: settings.printer_receipt_width,
+    });
+    openPrintPreview({
+      title: mark.isReprint
+        ? `In lại phiếu ${String(orderDetail.order.code)} (Lần ${mark.printCount})`
+        : `In phiếu ${String(orderDetail.order.code)}`,
+      html,
+      pageSize: settings.printer_receipt_width,
+      defaultPdfName: `${String(orderDetail.order.code)}.pdf`,
+    });
+  };
+
+  const openDeliveryModal = () => {
+    if (!detail) return;
+    const qMap: Record<number, number> = {};
+    for (const i of detail.items) {
+      const rem = Math.max(0, Number(i.qty_ordered) - Number(i.qty_delivered));
+      if (rem > 0) qMap[Number(i.id)] = rem;
+    }
+    setDeliverQtys(qMap);
+    setDelConfirmInstall(false);
+    setDelCash(0);
+    setDelBank(0);
+    setDelBankConfirmed(false);
+    setDeliverOpen(true);
+  };
+
+  const openReturnModal = () => {
+    if (!detail) return;
+    const qMap: Record<number, number> = {};
+    const cMap: Record<number, 'sellable' | 'defective' | 'inspection'> = {};
+    for (const i of detail.items) {
+      qMap[Number(i.id)] = 0;
+      cMap[Number(i.id)] = 'sellable';
+    }
+    setRetQtys(qMap);
+    setRetConds(cMap);
+    setRetMethod(Number(detail.order.debt_amount) > 0 ? 'reduce_debt' : 'cash');
+    setRetReason('');
+    setReturnOpen(true);
+  };
+
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ['sales-list'] });
+    void refetchDetail();
+  };
+
+  return (
+    <div className="p-5 space-y-4 max-w-[1680px] mx-auto">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold text-ink">
+            {mode === 'orders' ? 'Quản lý Đơn đặt hàng & Đặt cọc' : 'Quản lý Hóa đơn bán hàng'}
+          </h1>
+          <p className="text-xs text-ink-secondary">
+            {mode === 'orders'
+              ? 'Tách trạng thái giao hàng, thu tiền, đặt cọc và lắp đặt • Hỗ trợ giao nhiều đợt & cấn cọc tự động'
+              : 'Phân biệt rõ Phiếu bán hàng nội bộ & Hóa đơn điện tử • Hỗ trợ đổi trả, in lại có đánh dấu và hủy đảo chứng từ'}
+          </p>
+        </div>
+      </div>
+
+      <Card className="p-3 flex flex-wrap gap-2.5">
+        <div className="relative flex-1 min-w-[240px]">
+          <Search className="w-4 h-4 text-ink-secondary absolute left-3 top-1/2 -translate-y-1/2" />
+          <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Tìm mã đơn, tên khách, SĐT, công trình..." className="pl-9" />
+        </div>
+        <Select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="w-48">
+          <option value="">Tất cả trạng thái</option>
+          <option value="confirmed">Đã chốt / Đang giữ hàng</option>
+          <option value="partial_delivered">Đã giao một phần</option>
+          <option value="delivered">Đã giao đủ</option>
+          <option value="completed">Hoàn thành</option>
+          <option value="cancelled">Đã hủy (đảo GD)</option>
+        </Select>
+      </Card>
+
+      <Card className="overflow-x-auto">
+        <table className="w-full text-xs text-left">
+          <thead className="bg-surface-muted border-b border-border text-ink-secondary">
+            <tr>
+              <th className="p-3">Mã phiếu / Ngày</th>
+              <th className="p-3">Khách hàng / Công trình</th>
+              <th className="p-3 text-right">Tổng tiền</th>
+              <th className="p-3 text-right">Cọc / Đã thu</th>
+              <th className="p-3 text-right">Còn nợ</th>
+              <th className="p-3">Giao hàng</th>
+              <th className="p-3">Trạng thái & HĐĐT</th>
+              <th className="p-3 text-right">Xem</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border">
+            {(listRes?.items ?? []).length === 0 ? (
+              <tr><td colSpan={8} className="p-10 text-center text-ink-secondary">Chưa có chứng từ nào trong danh sách.</td></tr>
+            ) : (
+              (listRes?.items ?? []).map((o) => (
+                <tr key={String(o.id)} className="hover:bg-surface-muted/50 cursor-pointer" onClick={() => setSelectedId(Number(o.id))}>
+                  <td className="p-3">
+                    <div className="font-mono font-bold text-primary">{String(o.code)}</div>
+                    <div className="text-[11px] text-ink-secondary">{formatDateTimeVN(String(o.created_at))}</div>
+                  </td>
+                  <td className="p-3">
+                    <div className="font-bold text-ink">{String(o.customer_name || 'Khách lẻ')}</div>
+                    <div className="text-[11px] text-ink-secondary">{String(o.customer_phone || '')} {o.project_name ? `• ${String(o.project_name)}` : ''}</div>
+                  </td>
+                  <td className="p-3 text-right font-bold tabular-nums">{formatVND(Number(o.grand_total))}</td>
+                  <td className="p-3 text-right tabular-nums text-success font-semibold">
+                    {formatVND(Number(o.paid_total))}
+                    {Number(o.deposit_received) > 0 && (
+                      <div className="text-[10px] text-ink-secondary">Cọc: {formatVND(Number(o.deposit_received))}</div>
+                    )}
+                  </td>
+                  <td className="p-3 text-right tabular-nums font-bold text-danger">
+                    {Number(o.debt_amount) > 0 ? formatVND(Number(o.debt_amount)) : '—'}
+                  </td>
+                  <td className="p-3">
+                    <Badge tone={o.delivery_status === 'delivered' ? 'success' : o.delivery_status === 'partial' ? 'warning' : 'default'}>
+                      {o.delivery_status === 'delivered' ? 'Đã giao đủ' : o.delivery_status === 'partial' ? 'Giao 1 phần' : 'Chưa giao'}
+                    </Badge>
+                  </td>
+                  <td className="p-3 space-x-1">
+                    <Badge tone={o.status === 'cancelled' ? 'danger' : o.status === 'completed' ? 'success' : 'primary'}>
+                      {String(o.status)}
+                    </Badge>
+                    {o.einvoice_status === 'issued' && <Badge tone="success">HĐĐT</Badge>}
+                  </td>
+                  <td className="p-3 text-right">
+                    <Button size="sm" variant="ghost" onClick={(e) => { e.stopPropagation(); setSelectedId(Number(o.id)); }}>
+                      <Eye className="w-4 h-4" />
+                    </Button>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </Card>
+
+      {/* ORDER / INVOICE FULL DETAIL MODAL */}
+      <Modal
+        open={Boolean(selectedId && detail)}
+        onClose={() => setSelectedId(null)}
+        title={`Chi tiết chứng từ ${String(detail?.order.code || '')}`}
+        subtitle={`Loại: ${detail?.order.doc_category === 'einvoice_linked' ? 'Đã liên kết Hóa đơn điện tử' : 'Phiếu bán hàng nội bộ'} • Số lần in: ${String(detail?.order.print_count || 0)}`}
+        size="xl"
+      >
+        {detail && (
+          <div className="space-y-4 text-xs">
+            {/* Action buttons */}
+            <div className="flex flex-wrap gap-2 pb-3 border-b border-border">
+              <Button size="sm" variant="outline" onClick={() => void handleReprint(detail)}>
+                <Printer className="w-4 h-4" /> {Number(detail.order.print_count) > 0 ? 'In lại (Đánh dấu Bản in lại)' : 'In phiếu'}
+              </Button>
+              {detail.order.status !== 'cancelled' && detail.order.delivery_status !== 'delivered' && hasPermission('delivery.manage') && (
+                <Button size="sm" variant="primary" onClick={openDeliveryModal}>
+                  <Truck className="w-4 h-4" /> Xuất giao đợt mới
+                </Button>
+              )}
+              {detail.order.status !== 'cancelled' && hasPermission('returns.manage') && (
+                <Button size="sm" variant="secondary" onClick={openReturnModal}>
+                  <RotateCcw className="w-4 h-4" /> Đổi / Trả hàng
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setEinvStatus((detail.order.einvoice_status as typeof einvStatus) || 'not_issued');
+                  setEinvNo(String(detail.order.einvoice_number || ''));
+                  setEinvLookup(String(detail.order.einvoice_lookup_code || ''));
+                  setEinvoiceOpen(true);
+                }}
+              >
+                <FileCheck2 className="w-4 h-4" /> Hóa đơn điện tử
+              </Button>
+              {detail.order.status !== 'cancelled' && hasPermission('invoices.void') && (
+                <Button size="sm" variant="danger" onClick={() => setVoidOpen(true)}>
+                  <Ban className="w-4 h-4" /> Hủy / Đảo chứng từ
+                </Button>
+              )}
+            </div>
+
+            {/* Summary KPIs */}
+            <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
+              <div className="p-3 rounded-lg bg-surface-muted border border-border">
+                <div className="text-ink-secondary">Giá trị hợp đồng</div>
+                <div className="text-sm font-bold tabular-nums">{formatVND(Number(detail.order.grand_total))}</div>
+              </div>
+              <div className="p-3 rounded-lg bg-surface-muted border border-border">
+                <div className="text-ink-secondary">Tiền cọc (Đã cấn)</div>
+                <div className="text-sm font-bold tabular-nums">
+                  {formatVND(Number(detail.order.deposit_received))} ({formatVND(Number(detail.order.deposit_applied))})
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-success-soft">
+                <div className="text-success">Tổng đã thu</div>
+                <div className="text-sm font-bold text-success tabular-nums">{formatVND(Number(detail.order.paid_total))}</div>
+              </div>
+              <div className="p-3 rounded-lg bg-danger-soft">
+                <div className="text-danger">Công nợ hàng đã giao</div>
+                <div className="text-sm font-bold text-danger tabular-nums">{formatVND(Number(detail.order.debt_amount))}</div>
+              </div>
+              <div className="p-3 rounded-lg bg-surface-muted border border-border">
+                <div className="text-ink-secondary">Công lắp / Vận chuyển</div>
+                <div className="text-sm font-bold tabular-nums">
+                  {formatVND(Number(detail.order.install_fee))} / {formatVND(Number(detail.order.shipping_fee))}
+                </div>
+              </div>
+            </div>
+
+            {/* Line Items Table */}
+            <div className="border border-border rounded-lg overflow-hidden">
+              <table className="w-full text-left">
+                <thead className="bg-surface-muted border-b border-border">
+                  <tr>
+                    <th className="p-2.5">Sản phẩm / Phòng</th>
+                    <th className="p-2.5 text-center">Đặt</th>
+                    <th className="p-2.5 text-center">Đang giữ</th>
+                    <th className="p-2.5 text-center">Đã giao</th>
+                    <th className="p-2.5 text-center">Đã trả</th>
+                    <th className="p-2.5 text-right">Đơn giá ròng</th>
+                    <th className="p-2.5 text-right">Thành tiền</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {detail.items.map((i) => (
+                    <tr key={String(i.id)}>
+                      <td className="p-2.5">
+                        <div className="font-bold">{String(i.product_name)}</div>
+                        <div className="text-[11px] text-ink-secondary">{String(i.product_sku)} • {String(i.room_name)}</div>
+                      </td>
+                      <td className="p-2.5 text-center tabular-nums font-bold">{String(i.qty_ordered)}</td>
+                      <td className="p-2.5 text-center tabular-nums text-amber-700 font-semibold">{String(i.qty_reserved)}</td>
+                      <td className="p-2.5 text-center tabular-nums text-success font-semibold">{String(i.qty_delivered)}</td>
+                      <td className="p-2.5 text-center tabular-nums text-danger">{String(i.qty_returned)}</td>
+                      <td className="p-2.5 text-right tabular-nums">{formatVND(Number(i.net_unit_price))}</td>
+                      <td className="p-2.5 text-right tabular-nums font-bold">{formatVND(Number(i.line_total))}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Delivery & Payment History */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div className="p-3 rounded-lg border border-border space-y-1.5">
+                <div className="font-bold text-ink">Các đợt giao hàng ({detail.deliveries.length})</div>
+                {detail.deliveries.length === 0 ? (
+                  <div className="text-ink-secondary">Chưa xuất giao đợt nào.</div>
+                ) : (
+                  detail.deliveries.map((d) => (
+                    <div key={String(d.id)} className="flex justify-between py-1 border-b border-border/60 last:border-0">
+                      <span><strong>{String(d.code)}</strong> ({formatDateTimeVN(String(d.created_at))})</span>
+                      <span className="tabular-nums">Hàng: {formatVND(Number(d.goods_value))} • Cấn cọc: {formatVND(Number(d.deposit_applied))}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="p-3 rounded-lg border border-border space-y-1.5">
+                <div className="font-bold text-ink">Lịch sử thanh toán ({detail.payments.length})</div>
+                {detail.payments.length === 0 ? (
+                  <div className="text-ink-secondary">Chưa phát sinh phiếu thu.</div>
+                ) : (
+                  detail.payments.map((p) => (
+                    <div key={String(p.id)} className="flex justify-between py-1 border-b border-border/60 last:border-0">
+                      <span><strong>{String(p.code)}</strong> ({String(p.payment_type)})</span>
+                      <span className="font-bold text-success tabular-nums">{formatVND(Number(p.allocated_amount || p.amount))}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* PARTIAL / FULL DELIVERY BATCH MODAL */}
+      <Modal open={deliverOpen} onClose={() => setDeliverOpen(false)} title="Xuất giao hàng đợt mới & Cấn trừ cọc tự động" size="md">
+        {detail && (
+          <div className="space-y-4 text-xs">
+            <div className="border border-border rounded-lg divide-y divide-border">
+              {detail.items.map((i) => {
+                const id = Number(i.id);
+                const rem = Math.max(0, Number(i.qty_ordered) - Number(i.qty_delivered));
+                if (rem <= 0) return null;
+                return (
+                  <div key={id} className="p-3 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold">{String(i.product_name)}</div>
+                      <div className="text-ink-secondary">Còn chưa giao: {rem} {String(i.unit)}</div>
+                    </div>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={rem}
+                      value={deliverQtys[id] ?? 0}
+                      onChange={(e) => setDeliverQtys((p) => ({ ...p, [id]: Math.min(rem, Math.max(0, Number(e.target.value) || 0)) }))}
+                      className="w-24 text-center font-bold"
+                    />
+                  </div>
+                );
+              })}
+            </div>
+
+            {Number(detail.order.install_fee) > 0 && Number(detail.order.confirmed_service_total) < Number(detail.order.install_fee) && (
+              <label className="flex items-center gap-2 p-3 rounded-lg bg-primary-50 font-semibold cursor-pointer">
+                <input type="checkbox" checked={delConfirmInstall} onChange={(e) => setDelConfirmInstall(e.target.checked)} />
+                <span>Xác nhận nghiệm thu & ghi nhận công lắp đặt ({formatVND(Number(detail.order.install_fee))}) trong đợt này</span>
+              </label>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="font-semibold block mb-1">Thu tiền mặt khi giao (VND)</label>
+                <Input type="number" value={delCash} onChange={(e) => setDelCash(toIntVND(e.target.value))} />
+              </div>
+              <div>
+                <label className="font-semibold block mb-1">Khách chuyển khoản đợt này (VND)</label>
+                <Input type="number" value={delBank} onChange={(e) => setDelBank(toIntVND(e.target.value))} />
+              </div>
+            </div>
+
+            {delBank > 0 && (
+              <label className="flex items-center gap-2 p-2.5 rounded-lg bg-warning-soft text-amber-900 font-semibold cursor-pointer">
+                <input type="checkbox" checked={delBankConfirmed} onChange={(e) => setDelBankConfirmed(e.target.checked)} />
+                <span>Xác nhận thủ công đã nhận chuyển khoản {formatVND(delBank)}</span>
+              </label>
+            )}
+
+            <div>
+              <label className="font-semibold block mb-1">Ngày hẹn trả phần công nợ còn lại (nếu ghi nợ)</label>
+              <Input type="date" value={delDueDate} onChange={(e) => setDelDueDate(e.target.value)} />
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setDeliverOpen(false)}>Hủy</Button>
+              <Button
+                variant="success"
+                disabled={delBank > 0 && !delBankConfirmed}
+                onClick={async () => {
+                  try {
+                    const sendItems = Object.entries(deliverQtys)
+                      .filter(([, q]) => q > 0)
+                      .map(([id, q]) => ({ orderItemId: Number(id), qtyToDeliver: q }));
+                    await api.post('/api/deliveries/batch', {
+                      orderId: Number(detail.order.id),
+                      items: sendItems,
+                      confirmInstallFee: delConfirmInstall,
+                      cashAmount: delCash,
+                      bankAmount: delBank,
+                      bankConfirmed: delBankConfirmed,
+                      dueDate: delDueDate || null,
+                    });
+                    setDeliverOpen(false);
+                    refresh();
+                    addToast({ type: 'success', title: 'Đã xuất giao đợt hàng, nhả giữ tồn & cấn cọc tự động' });
+                  } catch (err) {
+                    addToast({ type: 'error', title: 'Lỗi xuất giao hàng', message: err instanceof Error ? err.message : String(err) });
+                  }
+                }}
+              >
+                Xác nhận xuất giao
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* RETURN MODAL */}
+      <Modal open={returnOpen} onClose={() => setReturnOpen(false)} title="Lập phiếu trả hàng theo hóa đơn gốc" size="md">
+        {detail && (
+          <div className="space-y-4 text-xs">
+            <div className="border border-border rounded-lg divide-y divide-border">
+              {detail.items.map((i) => {
+                const id = Number(i.id);
+                const maxRet = Math.max(0, Number(i.qty_delivered) - Number(i.qty_returned));
+                if (maxRet <= 0) return null;
+                return (
+                  <div key={id} className="p-3 flex items-center justify-between gap-2">
+                    <div className="flex-1">
+                      <div className="font-bold">{String(i.product_name)}</div>
+                      <div className="text-ink-secondary">Tối đa trả: {maxRet} • Hoàn theo giá ròng: {formatVND(Number(i.net_unit_price))}</div>
+                    </div>
+                    <Select
+                      value={retConds[id] || 'sellable'}
+                      onChange={(e) => setRetConds((p) => ({ ...p, [id]: e.target.value as 'sellable' | 'defective' | 'inspection' }))}
+                      className="w-36 h-8 text-xs"
+                    >
+                      <option value="sellable">Nguyên vẹn → Kho bán</option>
+                      <option value="defective">Lỗi/vỡ → Kho lỗi</option>
+                      <option value="inspection">Chờ kiểm tra</option>
+                    </Select>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={maxRet}
+                      value={retQtys[id] ?? 0}
+                      onChange={(e) => setRetQtys((p) => ({ ...p, [id]: Math.min(maxRet, Math.max(0, Number(e.target.value) || 0)) }))}
+                      className="w-16 h-8 text-center font-bold"
+                    />
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="font-semibold block mb-1">Hình thức hoàn</label>
+                <Select value={retMethod} onChange={(e) => setRetMethod(e.target.value as typeof retMethod)}>
+                  <option value="cash">Hoàn tiền mặt</option>
+                  <option value="bank_qr">Chuyển khoản hoàn</option>
+                  <option value="reduce_debt">Giảm trừ công nợ đơn</option>
+                </Select>
+              </div>
+              <div>
+                <label className="font-semibold block mb-1">Lý do trả hàng *</label>
+                <Input value={retReason} onChange={(e) => setRetReason(e.target.value)} placeholder="VD: Không vừa kích thước khoét đá" />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setReturnOpen(false)}>Hủy</Button>
+              <Button
+                variant="primary"
+                disabled={!retReason.trim()}
+                onClick={async () => {
+                  try {
+                    const sendItems = Object.entries(retQtys)
+                      .filter(([, q]) => q > 0)
+                      .map(([id, q]) => ({ orderItemId: Number(id), quantity: q, condition: retConds[Number(id)] || 'sellable' }));
+                    await api.post('/api/returns', {
+                      originalOrderId: Number(detail.order.id),
+                      returnType: 'return',
+                      refundMethod: retMethod,
+                      reason: retReason.trim(),
+                      items: sendItems,
+                    });
+                    setReturnOpen(false);
+                    refresh();
+                    addToast({ type: 'success', title: 'Đã xử lý trả hàng & nhập lại đúng phân khu kho' });
+                  } catch (err) {
+                    addToast({ type: 'error', title: 'Lỗi trả hàng', message: err instanceof Error ? err.message : String(err) });
+                  }
+                }}
+              >
+                Xác nhận trả hàng
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* VOID ORDER MODAL */}
+      <Modal open={voidOpen} onClose={() => setVoidOpen(false)} title="Hủy / Đảo chứng từ đã chốt" subtitle="Hệ thống không xóa vĩnh viễn chứng từ mà lập bút toán đảo hoàn kho & công nợ." size="sm">
+        <div className="space-y-3 text-xs">
+          <div>
+            <label className="font-semibold block mb-1">Lý do hủy chứng từ (bắt buộc lưu nhật ký) *</label>
+            <Input value={voidReason} onChange={(e) => setVoidReason(e.target.value)} placeholder="VD: Nhập nhầm mã khách hàng" />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setVoidOpen(false)}>Đóng</Button>
+            <Button
+              variant="danger"
+              disabled={voidReason.trim().length < 2}
+              onClick={async () => {
+                if (!detail) return;
+                await api.post(`/api/sales/orders/${detail.order.id}/void`, { reason: voidReason.trim() });
+                setVoidOpen(false);
+                refresh();
+                addToast({ type: 'success', title: 'Đã hủy & đảo giao dịch an toàn' });
+              }}
+            >
+              Xác nhận hủy chứng từ
+            </Button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* E-INVOICE METADATA MODAL */}
+      <Modal open={einvoiceOpen} onClose={() => setEinvoiceOpen(false)} title="Theo dõi Hóa đơn điện tử hợp pháp" subtitle="Tách biệt hoàn toàn với Phiếu bán hàng nội bộ" size="sm">
+        <div className="space-y-3 text-xs">
+          <div>
+            <label className="font-semibold block mb-1">Trạng thái phát hành HĐĐT</label>
+            <Select value={einvStatus} onChange={(e) => setEinvStatus(e.target.value as typeof einvStatus)}>
+              <option value="not_issued">Chưa xuất HĐĐT (Chỉ phiếu nội bộ)</option>
+              <option value="pending">Đang chờ kế toán phát hành</option>
+              <option value="issued">Đã phát hành HĐĐT hợp pháp</option>
+              <option value="error">Lỗi phát hành — cần kiểm tra trước khi gửi lại</option>
+            </Select>
+          </div>
+          <div>
+            <label className="font-semibold block mb-1">Số hóa đơn điện tử</label>
+            <Input value={einvNo} onChange={(e) => setEinvNo(e.target.value)} placeholder="VD: 00001234" />
+          </div>
+          <div>
+            <label className="font-semibold block mb-1">Mã tra cứu cơ quan thuế / nhà cung cấp</label>
+            <Input value={einvLookup} onChange={(e) => setEinvLookup(e.target.value)} placeholder="Mã tra cứu..." />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setEinvoiceOpen(false)}>Đóng</Button>
+            <Button
+              variant="primary"
+              onClick={async () => {
+                if (!detail) return;
+                await api.put(`/api/sales/orders/${detail.order.id}/einvoice`, {
+                  einvoice_status: einvStatus,
+                  einvoice_number: einvNo,
+                  einvoice_lookup_code: einvLookup,
+                });
+                setEinvoiceOpen(false);
+                refresh();
+                addToast({ type: 'success', title: 'Đã cập nhật thông tin Hóa đơn điện tử' });
+              }}
+            >
+              Lưu thông tin HĐĐT
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+};

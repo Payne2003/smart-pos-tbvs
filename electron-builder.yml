@@ -1,0 +1,52 @@
+appId: com.smartpos.sanitaryware
+productName: SMART POS
+copyright: Copyright © 2026 SMART POS
+directories:
+  buildResources: build
+  output: release
+files:
+  - dist-electron/**/*
+  - dist-server/**/*
+  - dist-renderer/**/*
+  - build/icon.png
+  - build/icon.ico
+  - package.json
+  - node_modules/better-sqlite3/**/*
+  - node_modules/bindings/**/*
+  - node_modules/file-uri-to-path/**/*
+  - node_modules/prebuild-install/**/*
+  - node_modules/node-addon-api/**/*
+asar: true
+asarUnpack:
+  - node_modules/better-sqlite3/**/*
+  - node_modules/bindings/**/*
+  - node_modules/file-uri-to-path/**/*
+  - dist-server/**/*
+npmRebuild: true
+buildDependenciesFromSource: false
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: SmartPOS-Setup.exe
+  requestedExecutionLevel: asInvoker
+  signAndEditExecutable: false
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: SMART POS
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
+  installerLanguages:
+    - vi_VN
+    - en_US
+  language: "1066"
+  uninstallDisplayName: SMART POS - Quản lý bán hàng thiết bị vệ sinh
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false

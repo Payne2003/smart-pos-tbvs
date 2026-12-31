@@ -1,0 +1,93 @@
+@import '@fontsource/be-vietnam-pro/400.css';
+@import '@fontsource/be-vietnam-pro/500.css';
+@import '@fontsource/be-vietnam-pro/600.css';
+@import '@fontsource/be-vietnam-pro/700.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #F4F7FB;
+  --bg-surface: #FFFFFF;
+  --bg-surface-muted: #F8FAFC;
+  --text-primary: #172033;
+  --text-secondary: #64748B;
+  --border-color: #E2E8F0;
+  --success-soft: #DCFCE7;
+  --warning-soft: #FEF3C7;
+  --danger-soft: #FEE2E2;
+}
+
+html.dark {
+  --bg-canvas: #0B1220;
+  --bg-surface: #131D31;
+  --bg-surface-muted: #1B2740;
+  --text-primary: #F1F5F9;
+  --text-secondary: #94A3B8;
+  --border-color: #24334E;
+  --success-soft: rgba(22, 163, 74, 0.2);
+  --warning-soft: rgba(245, 158, 11, 0.2);
+  --danger-soft: rgba(220, 38, 38, 0.2);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: 'Be Vietnam Pro', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    overflow: hidden;
+  }
+
+  * {
+    border-color: var(--border-color);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom slim scrollbars for POS screens */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.35);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.55);
+}
+
+/* Reduced motion mode for low-spec Celeron POS hardware */
+html.reduce-motion *,
+html.reduce-motion *::before,
+html.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+@keyframes scanFlash {
+  0% {
+    background-color: rgba(8, 102, 232, 0.22);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.animate-scan-flash {
+  animation: scanFlash 0.7s ease-out;
+}

@@ -1,0 +1,36 @@
+{
+  "timestamp": "2026-12-31T02:44:15.607Z",
+  "dataset": {
+    "products": 50000,
+    "customers": 20000,
+    "invoices": 100000,
+    "dbSizeMB": 65.32
+  },
+  "coldBootMs": 1047.4,
+  "metrics": {
+    "exactBarcodeMs": {
+      "avg": 2.159640000000036,
+      "p95": 3.217899999999645
+    },
+    "skuSearchMs": {
+      "avg": 45.3223,
+      "p95": 68.82690000000002
+    },
+    "unsignedNameSearchMs": {
+      "avg": 47.15262999999986,
+      "p95": 65.74589999999989
+    },
+    "customerPhoneSearchMs": {
+      "avg": 22.991949999999726,
+      "p95": 38.7498999999998
+    },
+    "posCheckoutTxMs": {
+      "avg": 13.591839999999866,
+      "p95": 53.71699999999964
+    },
+    "dashboardMonthMs": {
+      "avg": 670.9678200000004,
+      "p95": 932.0169999999998
+    }
+  }
+}
