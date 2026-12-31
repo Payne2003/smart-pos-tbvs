@@ -77,6 +77,8 @@ export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ 
 
   // One-step Exchange with net price difference modal (Mindmap 08)
   const [exchangeOpen, setExchangeOpen] = useState(false);
+  const [exApprovalOpen, setExApprovalOpen] = useState(false);
+  const [exPending, setExPending] = useState(false);
   const [exRetQtys, setExRetQtys] = useState<Record<number, number>>({});
   const [exRetConds, setExRetConds] = useState<Record<number, 'sellable' | 'defective' | 'inspection'>>({});
   const [exNewProdId, setExNewProdId] = useState<number>(1);
@@ -86,6 +88,7 @@ export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ 
   const [exCashDiff, setExCashDiff] = useState<number>(0);
   const [exBankDiff, setExBankDiff] = useState<number>(0);
   const [exBankOk, setExBankOk] = useState(false);
+  const [exRefundMethod, setExRefundMethod] = useState<'cash' | 'bank_qr' | 'reduce_debt'>('cash');
 
   const params = new URLSearchParams({ docType, limit: '60' });
   if (search.trim()) params.set('search', search.trim());
@@ -188,7 +191,7 @@ export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ 
         originalOrderId: Number(detail.order.id),
         returnType: 'return',
         refundMethod: retMethod,
-        reason: approval ? retReason.trim() + ' — Duyệt: ' + approval.reason : retReason.trim(),
+        reason: approval && approval.reason.trim() ? `${retReason.trim()} — Duyệt: ${approval.reason.trim()}` : retReason.trim(),
         managerApproval: approval && { username: approval.username, secret: approval.secret },
         items,
       });
@@ -836,14 +839,18 @@ export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ 
                 variant="primary"
                 disabled={!selectedPoId}
                 onClick={async () => {
-                  await api.post(`/api/sales/orders/${detail.order.id}/link-po`, {
-                    orderItemId: Number(linkPoItem.id),
-                    linkedPoId: selectedPoId,
-                    expectedArrivalDate,
-                  });
-                  setLinkPoItem(null);
-                  refresh();
-                  addToast({ type: 'success', title: 'Đã gắn đơn mua NCC & ngày hàng dự kiến về' });
+                  try {
+                    await api.post(`/api/sales/orders/${detail.order.id}/link-po`, {
+                      orderItemId: Number(linkPoItem.id),
+                      linkedPoId: selectedPoId,
+                      expectedArrivalDate,
+                    });
+                    setLinkPoItem(null);
+                    refresh();
+                    addToast({ type: 'success', title: 'Đã gắn đơn mua NCC & ngày hàng dự kiến về' });
+                  } catch (err) {
+                    addToast({ type: 'error', title: 'Lỗi liên kết PO', message: err instanceof Error ? err.message : String(err) });
+                  }
                 }}
               >
                 Lưu liên kết PO
@@ -854,158 +861,215 @@ export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ 
       </Modal>
 
       {/* ONE-STEP EXCHANGE WITH PRICE DIFFERENCE MODAL */}
-      <Modal
-        open={exchangeOpen}
-        onClose={() => setExchangeOpen(false)}
-        title="Đổi hàng & Cấn trừ bù chênh lệch trong 1 bước"
-        subtitle="Nhập lại sản phẩm trả về đúng phân khu kho và tạo hóa đơn đổi cấn trừ giá trị hàng trả."
-        size="lg"
-      >
-        {detail && (() => {
-          const returnCredit = detail.items.reduce(
-            (sum, i) => sum + (exRetQtys[Number(i.id)] || 0) * Number(i.net_unit_price || 0),
-            0
-          );
-          const newTotal = toIntVND(exNewPrice) * exNewQty;
-          const netDiff = newTotal - returnCredit;
-          return (
-            <div className="space-y-4 text-xs">
-              <div>
-                <div className="font-bold mb-1.5">1. Chọn hàng khách trả lại:</div>
-                <div className="border border-border rounded-lg divide-y divide-border">
-                  {detail.items.map((i) => {
-                    const id = Number(i.id);
-                    const maxRet = Math.max(0, Number(i.qty_delivered) - Number(i.qty_returned));
-                    if (maxRet <= 0) return null;
-                    return (
-                      <div key={id} className="p-2.5 flex items-center justify-between gap-2">
-                        <div className="flex-1">
-                          <div className="font-semibold">{String(i.product_name)}</div>
-                          <div className="text-ink-secondary">Tối đa: {maxRet} • Giá hoàn: {formatVND(Number(i.net_unit_price))}</div>
-                        </div>
+      {(() => {
+        const returnCredit = detail?.items.reduce(
+          (sum, i) => sum + (exRetQtys[Number(i.id)] || 0) * Number(i.net_unit_price || 0),
+          0
+        ) ?? 0;
+        const newTotal = toIntVND(exNewPrice) * exNewQty;
+        const netDiff = newTotal - returnCredit;
+        const excessCredit = Math.max(0, returnCredit - newTotal);
+        const { debtReduced: exDebtCredit, cashOrBankRefund: exCashRefund } = calculateReturnSettlement(
+          excessCredit,
+          Number(detail?.order.debt_amount ?? 0),
+          exRefundMethod
+        );
+        const exNeedsApproval = exCashRefund > 0 && !hasPermission('returns.approve_refund');
+
+        const submitExchange = async (approval?: { username: string; secret: string; reason: string }) => {
+          if (!detail || exPending) return;
+          setExApprovalOpen(false);
+          setExPending(true);
+          try {
+            const returnItems = Object.entries(exRetQtys)
+              .filter(([, q]) => q > 0)
+              .map(([id, q]) => ({ orderItemId: Number(id), quantity: q, condition: exRetConds[Number(id)] || 'sellable' }));
+            const res = await api.post<{ exchangeOrder: { code: string } }>('/api/returns/exchange', {
+              originalOrderId: Number(detail.order.id),
+              returnItems,
+              newItems: [{ productId: exNewProdId, qty: exNewQty, unitPrice: exNewPrice }],
+              reason: approval && approval.reason.trim() ? `${exReason.trim()} — Duyệt: ${approval.reason.trim()}` : exReason.trim(),
+              cashPaidDiff: exCashDiff,
+              bankPaidDiff: exBankDiff,
+              bankConfirmed: exBankOk,
+              excessRefundMethod: excessCredit > 0 ? exRefundMethod : undefined,
+              managerApproval: approval && { username: approval.username, secret: approval.secret },
+            });
+            setExchangeOpen(false);
+            refresh();
+            addToast({ type: 'success', title: `Đã đổi hàng & lập hóa đơn ${res.exchangeOrder.code}` });
+          } catch (err) {
+            addToast({ type: 'error', title: 'Lỗi đổi hàng', message: err instanceof Error ? err.message : String(err) });
+          } finally {
+            setExPending(false);
+          }
+        };
+
+        return (
+          <>
+            <Modal
+              open={exchangeOpen && !exApprovalOpen}
+              onClose={() => !exPending && setExchangeOpen(false)}
+              title="Đổi hàng & Cấn trừ bù chênh lệch trong 1 bước"
+              subtitle="Nhập lại sản phẩm trả về đúng phân khu kho và tạo hóa đơn đổi cấn trừ giá trị hàng trả."
+              size="lg"
+            >
+              {detail && (
+                <div className="space-y-4 text-xs">
+                  <div>
+                    <div className="font-bold mb-1.5">1. Chọn hàng khách trả lại:</div>
+                    <div className="border border-border rounded-lg divide-y divide-border">
+                      {detail.items.map((i) => {
+                        const id = Number(i.id);
+                        const maxRet = Math.max(0, Number(i.qty_delivered) - Number(i.qty_returned));
+                        if (maxRet <= 0) return null;
+                        return (
+                          <div key={id} className="p-2.5 flex items-center justify-between gap-2">
+                            <div className="flex-1">
+                              <div className="font-semibold">{String(i.product_name)}</div>
+                              <div className="text-ink-secondary">Tối đa: {maxRet} • Giá hoàn: {formatVND(Number(i.net_unit_price))}</div>
+                            </div>
+                            <Select
+                              value={exRetConds[id] || 'sellable'}
+                              onChange={(e) => setExRetConds((p) => ({ ...p, [id]: e.target.value as 'sellable' | 'defective' | 'inspection' }))}
+                              className="w-36 h-8 text-xs"
+                            >
+                              <option value="sellable">Nguyên vẹn → Kho bán</option>
+                              <option value="defective">Lỗi/vỡ → Kho lỗi</option>
+                              <option value="inspection">Chờ kiểm tra</option>
+                            </Select>
+                            <Input
+                              type="number"
+                              min={0}
+                              max={maxRet}
+                              value={exRetQtys[id] ?? 0}
+                              onChange={(e) => setExRetQtys((p) => ({ ...p, [id]: Math.min(maxRet, Math.max(0, Number(e.target.value) || 0)) }))}
+                              className="w-16 h-8 text-center font-bold"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="p-3 rounded-lg bg-surface-muted border border-border space-y-2.5">
+                    <div className="font-bold">2. Sản phẩm mới khách đổi sang:</div>
+                    <div className="grid grid-cols-12 gap-2">
+                      <div className="col-span-7">
                         <Select
-                          value={exRetConds[id] || 'sellable'}
-                          onChange={(e) => setExRetConds((p) => ({ ...p, [id]: e.target.value as 'sellable' | 'defective' | 'inspection' }))}
-                          className="w-36 h-8 text-xs"
+                          value={exNewProdId}
+                          onChange={(e) => {
+                            const pid = Number(e.target.value);
+                            setExNewProdId(pid);
+                            const found = (catalogProds?.items ?? []).find((p) => p.id === pid);
+                            if (found) setExNewPrice(found.retail_price);
+                          }}
                         >
-                          <option value="sellable">Nguyên vẹn → Kho bán</option>
-                          <option value="defective">Lỗi/vỡ → Kho lỗi</option>
-                          <option value="inspection">Chờ kiểm tra</option>
+                          {(catalogProds?.items ?? []).map((p) => (
+                            <option key={p.id} value={p.id}>{p.sku} — {p.name}</option>
+                          ))}
                         </Select>
-                        <Input
-                          type="number"
-                          min={0}
-                          max={maxRet}
-                          value={exRetQtys[id] ?? 0}
-                          onChange={(e) => setExRetQtys((p) => ({ ...p, [id]: Math.min(maxRet, Math.max(0, Number(e.target.value) || 0)) }))}
-                          className="w-16 h-8 text-center font-bold"
-                        />
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
+                      <div className="col-span-2">
+                        <Input type="number" min={1} value={exNewQty} onChange={(e) => setExNewQty(Math.max(1, Number(e.target.value) || 1))} />
+                      </div>
+                      <div className="col-span-3">
+                        <Input type="number" value={exNewPrice} onChange={(e) => setExNewPrice(toIntVND(e.target.value))} className="tabular-nums font-bold" />
+                      </div>
+                    </div>
+                  </div>
 
-              <div className="p-3 rounded-lg bg-surface-muted border border-border space-y-2.5">
-                <div className="font-bold">2. Sản phẩm mới khách đổi sang:</div>
-                <div className="grid grid-cols-12 gap-2">
-                  <div className="col-span-7">
-                    <Select
-                      value={exNewProdId}
-                      onChange={(e) => {
-                        const pid = Number(e.target.value);
-                        setExNewProdId(pid);
-                        const found = (catalogProds?.items ?? []).find((p) => p.id === pid);
-                        if (found) setExNewPrice(found.retail_price);
-                      }}
-                    >
-                      {(catalogProds?.items ?? []).map((p) => (
-                        <option key={p.id} value={p.id}>{p.sku} — {p.name}</option>
-                      ))}
-                    </Select>
+                  <div className="grid grid-cols-3 gap-2.5 text-center">
+                    <div className="p-2.5 rounded-lg bg-surface-muted border border-border">
+                      <div className="text-ink-secondary">Giá trị hàng trả</div>
+                      <div className="font-bold text-sm tabular-nums">{formatVND(returnCredit)}</div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-surface-muted border border-border">
+                      <div className="text-ink-secondary">Giá trị hàng mới</div>
+                      <div className="font-bold text-sm tabular-nums">{formatVND(newTotal)}</div>
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-primary-50 border border-primary/20">
+                      <div className="text-primary">{netDiff >= 0 ? 'Khách bù thêm' : 'Chênh thừa hoàn khách'}</div>
+                      <div className="font-bold text-sm text-primary tabular-nums">{formatVND(Math.abs(netDiff))}</div>
+                    </div>
                   </div>
-                  <div className="col-span-2">
-                    <Input type="number" min={1} value={exNewQty} onChange={(e) => setExNewQty(Math.max(1, Number(e.target.value) || 1))} />
-                  </div>
-                  <div className="col-span-3">
-                    <Input type="number" value={exNewPrice} onChange={(e) => setExNewPrice(toIntVND(e.target.value))} className="tabular-nums font-bold" />
-                  </div>
-                </div>
-              </div>
 
-              <div className="grid grid-cols-3 gap-2.5 text-center">
-                <div className="p-2.5 rounded-lg bg-surface-muted border border-border">
-                  <div className="text-ink-secondary">Giá trị hàng trả</div>
-                  <div className="font-bold text-sm tabular-nums">{formatVND(returnCredit)}</div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-surface-muted border border-border">
-                  <div className="text-ink-secondary">Giá trị hàng mới</div>
-                  <div className="font-bold text-sm tabular-nums">{formatVND(newTotal)}</div>
-                </div>
-                <div className="p-2.5 rounded-lg bg-primary-50 border border-primary/20">
-                  <div className="text-primary">{netDiff >= 0 ? 'Khách bù thêm' : 'Chênh thừa trả lại'}</div>
-                  <div className="font-bold text-sm text-primary tabular-nums">{formatVND(Math.abs(netDiff))}</div>
-                </div>
-              </div>
-
-              {netDiff > 0 && (
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="font-semibold block mb-1">Khách bù tiền mặt (VND)</label>
-                    <Input type="number" value={exCashDiff} onChange={(e) => setExCashDiff(toIntVND(e.target.value))} />
-                  </div>
-                  <div>
-                    <label className="font-semibold block mb-1">Khách bù chuyển khoản (VND)</label>
-                    <Input type="number" value={exBankDiff} onChange={(e) => setExBankDiff(toIntVND(e.target.value))} />
-                  </div>
-                  {exBankDiff > 0 && (
-                    <label className="col-span-2 flex items-center gap-2 p-2 rounded bg-warning-soft text-amber-900 font-semibold cursor-pointer">
-                      <input type="checkbox" checked={exBankOk} onChange={(e) => setExBankOk(e.target.checked)} />
-                      <span>Xác nhận thủ công đã nhận chuyển khoản {formatVND(exBankDiff)}</span>
-                    </label>
+                  {netDiff > 0 && (
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="font-semibold block mb-1">Khách bù tiền mặt (VND)</label>
+                        <Input type="number" value={exCashDiff} onChange={(e) => setExCashDiff(toIntVND(e.target.value))} />
+                      </div>
+                      <div>
+                        <label className="font-semibold block mb-1">Khách bù chuyển khoản (VND)</label>
+                        <Input type="number" value={exBankDiff} onChange={(e) => setExBankDiff(toIntVND(e.target.value))} />
+                      </div>
+                      {exBankDiff > 0 && (
+                        <label className="col-span-2 flex items-center gap-2 p-2 rounded bg-warning-soft text-amber-900 font-semibold cursor-pointer">
+                          <input type="checkbox" checked={exBankOk} onChange={(e) => setExBankOk(e.target.checked)} />
+                          <span>Xác nhận thủ công đã nhận chuyển khoản {formatVND(exBankDiff)}</span>
+                        </label>
+                      )}
+                    </div>
                   )}
+
+                  {excessCredit > 0 && (
+                    <div className="p-3 rounded-lg bg-warning-soft/50 border border-amber-200 space-y-2">
+                      <div className="font-semibold text-amber-900">
+                        Xử lý chênh thừa trả lại khách ({formatVND(excessCredit)}):
+                      </div>
+                      <Select
+                        value={exRefundMethod}
+                        onChange={(e) => setExRefundMethod(e.target.value as 'cash' | 'bank_qr' | 'reduce_debt')}
+                      >
+                        <option value="cash">Hoàn chênh thừa bằng tiền mặt</option>
+                        <option value="bank_qr">Chuyển khoản hoàn chênh thừa</option>
+                        <option value="reduce_debt">Giảm công nợ đơn gốc (dư hoàn tiền mặt)</option>
+                      </Select>
+                      <div className="font-semibold text-ink">
+                        Giảm nợ {formatVND(exDebtCredit)} · Hoàn {exRefundMethod === 'bank_qr' ? 'chuyển khoản' : 'tiền mặt'} {formatVND(exCashRefund)}
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="font-semibold block mb-1">Lý do đổi hàng *</label>
+                    <Input value={exReason} onChange={(e) => setExReason(e.target.value)} placeholder="VD: Đổi sang mã sen cây màu đen mờ cao cấp hơn" />
+                  </div>
+
+                  <div className="flex justify-end gap-2">
+                    <Button variant="outline" disabled={exPending} onClick={() => setExchangeOpen(false)}>Hủy</Button>
+                    <Button
+                      variant="primary"
+                      disabled={exPending || returnCredit <= 0 || exReason.trim().length < 2 || (netDiff > 0 && exBankDiff > 0 && !exBankOk)}
+                      onClick={() => (exNeedsApproval ? setExApprovalOpen(true) : void submitExchange())}
+                    >
+                      {exNeedsApproval ? 'Yêu cầu duyệt hoàn chênh & đổi hàng' : 'Hoàn tất đổi hàng'}
+                    </Button>
+                  </div>
                 </div>
               )}
+            </Modal>
 
-              <div>
-                <label className="font-semibold block mb-1">Lý do đổi hàng *</label>
-                <Input value={exReason} onChange={(e) => setExReason(e.target.value)} placeholder="VD: Đổi sang mã sen cây màu đen mờ cao cấp hơn" />
-              </div>
-
-              <div className="flex justify-end gap-2">
-                <Button variant="outline" onClick={() => setExchangeOpen(false)}>Hủy</Button>
-                <Button
-                  variant="primary"
-                  disabled={returnCredit <= 0 || exReason.trim().length < 2 || (exBankDiff > 0 && !exBankOk)}
-                  onClick={async () => {
-                    try {
-                      const returnItems = Object.entries(exRetQtys)
-                        .filter(([, q]) => q > 0)
-                        .map(([id, q]) => ({ orderItemId: Number(id), quantity: q, condition: exRetConds[Number(id)] || 'sellable' }));
-                      const res = await api.post<{ exchangeOrder: { code: string } }>('/api/returns/exchange', {
-                        originalOrderId: Number(detail.order.id),
-                        returnItems,
-                        newItems: [{ productId: exNewProdId, qty: exNewQty, unitPrice: exNewPrice }],
-                        reason: exReason.trim(),
-                        cashPaidDiff: exCashDiff,
-                        bankPaidDiff: exBankDiff,
-                        bankConfirmed: exBankOk,
-                      });
-                      setExchangeOpen(false);
-                      refresh();
-                      addToast({ type: 'success', title: `Đã đổi hàng & lập hóa đơn bù chênh ${res.exchangeOrder.code}` });
-                    } catch (err) {
-                      addToast({ type: 'error', title: 'Lỗi đổi hàng', message: err instanceof Error ? err.message : String(err) });
-                    }
-                  }}
-                >
-                  Hoàn tất đổi hàng
-                </Button>
-              </div>
-            </div>
-          );
-        })()}
-      </Modal>
+            {exApprovalOpen && (
+              <ManagerApprovalModal
+                open
+                onClose={() => setExApprovalOpen(false)}
+                title="Duyệt hoàn tiền thừa khi đổi hàng"
+                description={exReason.trim()}
+                details={[
+                  { label: 'Hóa đơn gốc', value: String(detail?.order.code) },
+                  { label: 'Giá trị hàng trả', value: formatVND(returnCredit) },
+                  { label: 'Giá trị hàng mới', value: formatVND(newTotal) },
+                  { label: 'Giảm công nợ', value: formatVND(exDebtCredit) },
+                  { label: exRefundMethod === 'bank_qr' ? 'Hoàn chuyển khoản' : 'Hoàn tiền mặt', value: formatVND(exCashRefund) },
+                ]}
+                onConfirm={submitExchange}
+              />
+            )}
+          </>
+        );
+      })()}
     </div>
   );
 };

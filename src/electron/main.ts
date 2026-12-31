@@ -6,6 +6,7 @@ import {
   Menu,
   nativeImage,
   screen,
+  session,
   shell,
   Tray,
   utilityProcess,
@@ -13,6 +14,7 @@ import {
 } from 'electron';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { getBaseDataDir } from '../server/db/paths';
@@ -148,6 +150,14 @@ function createMainWindow(): void {
 
   // Security: prevent external navigation or popup hijacking
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const allowedDev = process.env.VITE_DEV_SERVER_URL;
+    const isLocalFile = targetUrl.startsWith('file://');
+    const isAllowedDev = Boolean(allowedDev && targetUrl.startsWith(allowedDev));
+    if (!isLocalFile && !isAllowedDev) {
+      event.preventDefault();
+    }
+  });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
@@ -406,20 +416,27 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('smartpos:openCashDrawer', async (_e, printerName?: string) => {
-    if (!printerName) {
+    if (!printerName || !printerName.trim()) {
       return {
         ok: false,
         message: 'Chưa chọn máy in hóa đơn nối ngăn kéo tiền (RJ11). Vui lòng cấu hình máy in nhiệt trong Cài đặt.',
       };
     }
-    // Send genuine raw ESC/POS cash drawer kick pulse (27,112,0,25,250) via Win32 winspool.drv P/Invoke
+    const cleanPrinter = printerName.trim();
+    const cachedDllPath = path.join(os.tmpdir(), 'SmartPosRawPrinter_v1.dll');
+    // Send genuine raw ESC/POS cash drawer kick pulse (27,112,0,25,250) via Win32 winspool.drv P/Invoke.
+    // Passes printer name strictly via env var (zero PowerShell string interpolation) and caches compiled DLL on disk.
     return new Promise((resolve) => {
-      const safePrinter = printerName.replace(/'/g, "''");
       const psScript = `
 $ErrorActionPreference = 'Stop'
-$p = Get-Printer -Name '${safePrinter}' -ErrorAction SilentlyContinue
+$printerName = $env:SMARTPOS_PRINTER_NAME
+$dllPath = $env:SMARTPOS_RAW_DLL
+$p = Get-Printer -Name $printerName -ErrorAction SilentlyContinue
 if (-not $p) { Write-Output 'PRINTER_NOT_FOUND'; exit 0 }
-Add-Type -TypeDefinition @"
+if (Test-Path -LiteralPath $dllPath) {
+  Add-Type -Path $dllPath
+} else {
+  $src = @"
 using System;
 using System.Runtime.InteropServices;
 public class SmartPosRawPrinter {
@@ -461,27 +478,46 @@ public class SmartPosRawPrinter {
   }
 }
 "@
-$sent = [SmartPosRawPrinter]::SendKick('${safePrinter}')
+  try {
+    Add-Type -TypeDefinition $src -OutputAssembly $dllPath -OutputType Library
+    Add-Type -Path $dllPath
+  } catch {
+    Add-Type -TypeDefinition $src
+  }
+}
+$sent = [SmartPosRawPrinter]::SendKick($printerName)
 if ($sent) { Write-Output 'DRAWER_KICKED' } else { Write-Output 'DRAWER_FAILED' }
 `;
-      execFile('powershell.exe', ['-NoProfile', '-Command', psScript], { timeout: 7000 }, (err, stdout) => {
-        if (err) {
-          resolve({ ok: false, message: 'Không thể gửi lệnh ESC/POS qua Windows Print Spooler.' });
-          return;
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        {
+          timeout: 8000,
+          env: {
+            ...process.env,
+            SMARTPOS_PRINTER_NAME: cleanPrinter,
+            SMARTPOS_RAW_DLL: cachedDllPath,
+          },
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve({ ok: false, message: 'Không thể gửi lệnh ESC/POS qua Windows Print Spooler.' });
+            return;
+          }
+          if (stdout.includes('PRINTER_NOT_FOUND')) {
+            resolve({ ok: false, message: `Không tìm thấy máy in "${cleanPrinter}" trên máy Windows.` });
+            return;
+          }
+          if (stdout.includes('DRAWER_KICKED')) {
+            resolve({
+              ok: true,
+              message: `Đã gửi xung mở ngăn kéo ESC/POS (1B 70 00 19 FA) tới máy in "${cleanPrinter}" thành công.`,
+            });
+            return;
+          }
+          resolve({ ok: false, message: `Máy in "${cleanPrinter}" từ chối lệnh RAW ESC/POS hoặc đang offline.` });
         }
-        if (stdout.includes('PRINTER_NOT_FOUND')) {
-          resolve({ ok: false, message: `Không tìm thấy máy in "${printerName}" trên máy Windows.` });
-          return;
-        }
-        if (stdout.includes('DRAWER_KICKED')) {
-          resolve({
-            ok: true,
-            message: `Đã gửi xung mở ngăn kéo ESC/POS (1B 70 00 19 FA) tới máy in "${printerName}" thành công.`,
-          });
-          return;
-        }
-        resolve({ ok: false, message: `Máy in "${printerName}" từ chối lệnh RAW ESC/POS hoặc đang offline.` });
-      });
+      );
     });
   });
 
@@ -563,6 +599,18 @@ app.on('second-instance', () => {
 });
 
 app.whenReady().then(async () => {
+  if (!process.env.VITE_DEV_SERVER_URL) {
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [
+            "default-src 'self' http://127.0.0.1:* data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' http://127.0.0.1:* data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:*;",
+          ],
+        },
+      });
+    });
+  }
   registerIpcHandlers();
   try {
     await startLocalServer(currentProfileMode);

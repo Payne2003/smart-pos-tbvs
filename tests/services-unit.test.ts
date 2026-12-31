@@ -25,6 +25,7 @@ import {
   deliverOrderBatch,
   processReturnOrder,
   recordPaymentAndCashbook,
+  settleExchangeExcess,
   voidOrder,
 } from '@server/services/sales.service';
 import {
@@ -750,11 +751,309 @@ describe('Direct Unit Tests — sales.service.ts & P0/P1 Upgrade APIs', () => {
       },
     });
     expect(exRes.statusCode).toBe(200);
-    const exJson = exRes.json() as { returnCredit: number; newTotal: number; netDifference: number; exchangeOrder: { grand_total: number; paid_total: number } };
+    const exJson = exRes.json() as {
+      returnCredit: number;
+      appliedCredit: number;
+      newTotal: number;
+      netDifference: number;
+      exchangeOrder: { id: number; grand_total: number; paid_total: number; debt_amount: number; gross_profit: number };
+    };
     expect(exJson.returnCredit).toBe(3_500_000);
+    expect(exJson.appliedCredit).toBe(3_500_000);
     expect(exJson.newTotal).toBe(5_000_000);
     expect(exJson.netDifference).toBe(1_500_000);
-    expect(exJson.exchangeOrder.grand_total).toBe(1_500_000);
-    expect(exJson.exchangeOrder.paid_total).toBe(1_500_000);
+    // Replacement invoice preserves true grand_total (5M) & gross_profit (2M) while recording only 1.5M incremental cash!
+    expect(exJson.exchangeOrder.grand_total).toBe(5_000_000);
+    expect(exJson.exchangeOrder.paid_total).toBe(5_000_000);
+    expect(exJson.exchangeOrder.debt_amount).toBe(0);
+    expect(exJson.exchangeOrder.gross_profit).toBe(2_000_000);
+    const exPay = ctx.db.prepare('SELECT amount FROM payments WHERE order_id = ?').get(exJson.exchangeOrder.id) as { amount: number };
+    expect(exPay.amount).toBe(1_500_000);
+  });
+
+  describe('Exchange accounting, floor-price & downward refund settlement', () => {
+    async function createCashierToken() {
+      const cashierRole = ctx.db.prepare("SELECT id FROM roles WHERE code = 'cashier'").get() as { id: number };
+      const createRes = await app.inject({
+        method: 'POST',
+        url: '/api/staff/users',
+        headers: headers(token),
+        payload: {
+          username: 'cashier_ex',
+          password: 'password123',
+          full_name: 'Thu Ngân Đổi Hàng',
+          role_id: cashierRole.id,
+        },
+      });
+      expect(createRes.statusCode).toBe(200);
+      const loginRes = await app.inject({
+        method: 'POST',
+        url: '/api/auth/login',
+        headers: headers(),
+        payload: { username: 'cashier_ex', password: 'password123' },
+      });
+      expect(loginRes.statusCode).toBe(200);
+      return (loginRes.json() as { token: string }).token;
+    }
+
+    function snapshotAll() {
+      return [
+        'sales_orders', 'sales_order_items', 'returns', 'return_items', 'payments',
+        'cashbook_entries', 'customers', 'debt_ledger',
+        'inventory_balances', 'inventory_movements', 'audit_logs',
+      ].map((t) => ctx.db.prepare('SELECT * FROM ' + t).all());
+    }
+
+    it('allows cashier without override_floor_price to run upward exchange without false floor-price violation', async () => {
+      const cashierToken = await createCashierToken();
+      const pCheap = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/products',
+          headers: headers(token),
+          payload: { sku: 'EX-CHEAP', name: 'Bồn cầu Phổ thông', cost_price: 2_000_000, retail_price: 3_500_000, floor_price: 2_800_000, initial_stock: 5 },
+        })
+      ).json() as { id: number };
+      const pHigh = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/products',
+          headers: headers(token),
+          payload: { sku: 'EX-HIGH', name: 'Bồn cầu Cao cấp', cost_price: 3_000_000, retail_price: 5_000_000, floor_price: 4_000_000, initial_stock: 5 },
+        })
+      ).json() as { id: number };
+      const cust = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/customers',
+          headers: headers(token),
+          payload: { name: 'Khách Đổi Nâng Cấp', phone: '0944444444' },
+        })
+      ).json() as { id: number };
+
+      const orig = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/sales/orders',
+          headers: headers(cashierToken),
+          payload: {
+            docType: 'pos_invoice',
+            customerId: cust.id,
+            warehouseId: whId,
+            items: [{ productId: pCheap.id, qty: 1, unitPrice: 3_500_000 }],
+            cashAmount: 3_500_000,
+          },
+        })
+      ).json() as { order: { id: number } };
+      const oi = ctx.db.prepare('SELECT id FROM sales_order_items WHERE order_id = ?').get(orig.order.id) as { id: number };
+
+      // Cashier has NO pos.override_floor_price, yet exchanging 3.5M -> 5M (floor 4M) must succeed cleanly!
+      const exRes = await app.inject({
+        method: 'POST',
+        url: '/api/returns/exchange',
+        headers: headers(cashierToken),
+        payload: {
+          originalOrderId: orig.order.id,
+          returnItems: [{ orderItemId: oi.id, quantity: 1, condition: 'sellable' }],
+          newItems: [{ productId: pHigh.id, qty: 1, unitPrice: 5_000_000 }],
+          reason: 'Khách đổi lên mẫu cao cấp hơn',
+          cashPaidDiff: 1_500_000,
+        },
+      });
+      expect(exRes.statusCode).toBe(200);
+      const ex = exRes.json() as {
+        appliedCredit: number;
+        excessCredit: number;
+        exchangeOrder: { id: number; grand_total: number; paid_total: number; debt_amount: number; gross_profit: number };
+      };
+      expect(ex.appliedCredit).toBe(3_500_000);
+      expect(ex.excessCredit).toBe(0);
+      expect(ex.exchangeOrder.grand_total).toBe(5_000_000);
+      expect(ex.exchangeOrder.paid_total).toBe(5_000_000);
+      expect(ex.exchangeOrder.debt_amount).toBe(0);
+      expect(ex.exchangeOrder.gross_profit).toBe(2_000_000);
+    });
+
+    it('enforces manager approval & atomic rollback on downward exchange cash refund, and settles cleanly once approved', async () => {
+      const cashierToken = await createCashierToken();
+      const pCheap = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/products',
+          headers: headers(token),
+          payload: { sku: 'EX-DN-A', name: 'Mẫu Tiết Kiệm', cost_price: 2_000_000, retail_price: 3_500_000, floor_price: 2_800_000, initial_stock: 5 },
+        })
+      ).json() as { id: number };
+      const pHigh = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/products',
+          headers: headers(token),
+          payload: { sku: 'EX-DN-B', name: 'Mẫu Cao Cấp', cost_price: 3_000_000, retail_price: 5_000_000, floor_price: 4_000_000, initial_stock: 5 },
+        })
+      ).json() as { id: number };
+      const cust = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/customers',
+          headers: headers(token),
+          payload: { name: 'Khách Đổi Xuống Mẫu', phone: '0955555555' },
+        })
+      ).json() as { id: number };
+
+      const orig = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/sales/orders',
+          headers: headers(cashierToken),
+          payload: {
+            docType: 'pos_invoice',
+            customerId: cust.id,
+            warehouseId: whId,
+            items: [{ productId: pHigh.id, qty: 1, unitPrice: 5_000_000 }],
+            cashAmount: 5_000_000,
+          },
+        })
+      ).json() as { order: { id: number } };
+      const oi = ctx.db.prepare('SELECT id FROM sales_order_items WHERE order_id = ?').get(orig.order.id) as { id: number };
+
+      const before = snapshotAll();
+      // 1. Without manager approval, cashier downward exchange requiring 1.5M cash payout must fail 403 and roll back ALL tables!
+      const blocked = await app.inject({
+        method: 'POST',
+        url: '/api/returns/exchange',
+        headers: headers(cashierToken),
+        payload: {
+          originalOrderId: orig.order.id,
+          returnItems: [{ orderItemId: oi.id, quantity: 1, condition: 'sellable' }],
+          newItems: [{ productId: pCheap.id, qty: 1, unitPrice: 3_500_000 }],
+          reason: 'Đổi xuống mẫu nhỏ hơn do phòng tắm hẹp',
+          excessRefundMethod: 'cash',
+        },
+      });
+      expect(blocked.statusCode).toBe(403);
+      expect(snapshotAll()).toEqual(before);
+
+      // 2. With valid owner PIN approval, downward exchange commits atomically & records 1.5M cash refund
+      const ok = await app.inject({
+        method: 'POST',
+        url: '/api/returns/exchange',
+        headers: headers(cashierToken),
+        payload: {
+          originalOrderId: orig.order.id,
+          returnItems: [{ orderItemId: oi.id, quantity: 1, condition: 'sellable' }],
+          newItems: [{ productId: pCheap.id, qty: 1, unitPrice: 3_500_000 }],
+          reason: 'Đổi xuống mẫu nhỏ hơn do phòng tắm hẹp',
+          excessRefundMethod: 'cash',
+          managerApproval: { username: 'owner', secret: '8888' },
+        },
+      });
+      expect(ok.statusCode).toBe(200);
+      const body = ok.json() as {
+        returnCredit: number;
+        appliedCredit: number;
+        excessCredit: number;
+        refundedExcess: number;
+        debtReduced: number;
+        returnRecord: { refund_amount: number; approved_by: number };
+        exchangeOrder: { grand_total: number; paid_total: number; debt_amount: number };
+      };
+      expect(body.returnCredit).toBe(5_000_000);
+      expect(body.appliedCredit).toBe(3_500_000);
+      expect(body.excessCredit).toBe(1_500_000);
+      expect(body.refundedExcess).toBe(1_500_000);
+      expect(body.debtReduced).toBe(0);
+      expect(body.returnRecord.refund_amount).toBe(1_500_000);
+      expect(body.returnRecord.approved_by).toBe(ownerUser.id);
+      expect(body.exchangeOrder.grand_total).toBe(3_500_000);
+      expect(body.exchangeOrder.paid_total).toBe(3_500_000);
+      expect(body.exchangeOrder.debt_amount).toBe(0);
+      const cashOut = ctx.db.prepare("SELECT amount FROM cashbook_entries WHERE direction = 'out'").all();
+      expect(cashOut).toEqual([{ amount: 1_500_000 }]);
+    });
+
+    it('reduces original order debt on downward exchange without requiring cash refund approval, and handles zero-excess guard', async () => {
+      const cashierToken = await createCashierToken();
+      const pCheap = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/products',
+          headers: headers(token),
+          payload: { sku: 'EX-DB-A', name: 'Chậu Nhỏ', cost_price: 2_000_000, retail_price: 3_500_000, floor_price: 2_800_000, initial_stock: 5 },
+        })
+      ).json() as { id: number };
+      const pHigh = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/products',
+          headers: headers(token),
+          payload: { sku: 'EX-DB-B', name: 'Chậu Lớn', cost_price: 3_000_000, retail_price: 5_000_000, floor_price: 4_000_000, initial_stock: 5 },
+        })
+      ).json() as { id: number };
+      const cust = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/customers',
+          headers: headers(token),
+          payload: { name: 'Khách Còn Nợ Đổi Xuống', phone: '0966666666' },
+        })
+      ).json() as { id: number };
+
+      // Sell 5M item, customer pays 3M, owes 2M debt
+      const orig = (
+        await app.inject({
+          method: 'POST',
+          url: '/api/sales/orders',
+          headers: headers(cashierToken),
+          payload: {
+            docType: 'pos_invoice',
+            customerId: cust.id,
+            warehouseId: whId,
+            items: [{ productId: pHigh.id, qty: 1, unitPrice: 5_000_000 }],
+            cashAmount: 3_000_000,
+          },
+        })
+      ).json() as { order: { id: number } };
+      const oi = ctx.db.prepare('SELECT id FROM sales_order_items WHERE order_id = ?').get(orig.order.id) as { id: number };
+
+      // Cashier exchanges down 5M -> 3.5M with reduce_debt (1.5M <= 2M debt -> 0 cash out -> no manager approval needed!)
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/returns/exchange',
+        headers: headers(cashierToken),
+        payload: {
+          originalOrderId: orig.order.id,
+          returnItems: [{ orderItemId: oi.id, quantity: 1, condition: 'sellable' }],
+          newItems: [{ productId: pCheap.id, qty: 1, unitPrice: 3_500_000 }],
+          reason: 'Đổi xuống chậu nhỏ trừ vào công nợ',
+          excessRefundMethod: 'reduce_debt',
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      const data = res.json() as { debtReduced: number; refundedExcess: number };
+      expect(data.debtReduced).toBe(1_500_000);
+      expect(data.refundedExcess).toBe(0);
+      const origAfter = ctx.db.prepare('SELECT debt_amount FROM sales_orders WHERE id = ?').get(orig.order.id) as { debt_amount: number };
+      expect(origAfter.debt_amount).toBe(500_000);
+      expect(ctx.db.prepare("SELECT * FROM cashbook_entries WHERE direction = 'out'").all()).toHaveLength(0);
+
+      // Direct unit check for zero-excess guard on settleExchangeExcess
+      const noop = settleExchangeExcess(
+        ctx,
+        {
+          returnId: 1,
+          returnCode: 'TH-NOOP',
+          originalOrderId: orig.order.id,
+          originalOrderCode: 'HD-NOOP',
+          originalOrderDebt: 500_000,
+          customerId: cust.id,
+          projectId: null,
+          excessCredit: 0,
+          refundMethod: 'cash',
+        },
+        ownerUser
+      );
+      expect(noop).toEqual({ debtReduced: 0, cashOrBankRefund: 0, approvedBy: null });
+    });
   });
 });

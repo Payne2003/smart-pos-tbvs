@@ -9,6 +9,7 @@ import {
   createOrderOrInvoice,
   deliverOrderBatch,
   processReturnOrder,
+  settleExchangeExcess,
 } from '../services/sales.service';
 import { expandProductForStock, mutateStock } from '../services/inventory.service';
 
@@ -658,6 +659,8 @@ export function registerCrmFulfillmentRoutes(app: FastifyInstance, ctx: AppConte
         cashPaidDiff: z.number().min(0).default(0),
         bankPaidDiff: z.number().min(0).default(0),
         bankConfirmed: z.boolean().default(false),
+        excessRefundMethod: z.enum(['cash', 'bank_qr', 'reduce_debt']).optional(),
+        managerApproval: z.object({ username: z.string().min(1), secret: z.string().min(1) }).optional(),
       })
       .parse(req.body);
 
@@ -681,6 +684,8 @@ export function registerCrmFulfillmentRoutes(app: FastifyInstance, ctx: AppConte
       const returnCredit = Number(retRecord.total_return_value || 0);
       const newTotal = body.newItems.reduce((s, i) => s + toIntVND(i.unitPrice) * i.qty, 0);
       const netDiff = newTotal - returnCredit;
+      const appliedCredit = Math.min(newTotal, returnCredit);
+      const excessCredit = Math.max(0, returnCredit - newTotal);
 
       const exchangeSale = createOrderOrInvoice(
         ctx,
@@ -690,24 +695,51 @@ export function registerCrmFulfillmentRoutes(app: FastifyInstance, ctx: AppConte
           projectId: orig.project_id ? Number(orig.project_id) : null,
           warehouseId: Number(orig.warehouse_id),
           items: body.newItems,
-          orderDiscountType: 'amount',
-          orderDiscountValue: Math.min(newTotal, returnCredit),
+          exchangeCreditAmount: appliedCredit,
           cashAmount: netDiff > 0 ? Math.max(0, toIntVND(body.cashPaidDiff)) : 0,
           bankAmount: netDiff > 0 ? Math.max(0, toIntVND(body.bankPaidDiff)) : 0,
           bankConfirmed: body.bankConfirmed,
-          notes: `Đơn đổi hàng từ phiếu trả ${retRecord.code} (cấn trừ ${returnCredit}đ)`,
+          notes: `Đơn đổi hàng từ phiếu trả ${retRecord.code} (cấn trừ ${appliedCredit}đ)`,
         },
         req.authUser!
       );
+
+      let excessSettlement = { debtReduced: 0, cashOrBankRefund: 0, approvedBy: null as number | null };
+      if (excessCredit > 0) {
+        const defaultExcessMethod: 'cash' | 'bank_qr' | 'reduce_debt' =
+          Number(orig.debt_amount || 0) > 0 ? 'reduce_debt' : 'cash';
+        excessSettlement = settleExchangeExcess(
+          ctx,
+          {
+            returnId: Number(retRecord.id),
+            returnCode: String(retRecord.code),
+            originalOrderId: body.originalOrderId,
+            originalOrderCode: String(orig.code),
+            originalOrderDebt: Number(orig.debt_amount || 0),
+            customerId: orig.customer_id ? Number(orig.customer_id) : null,
+            projectId: orig.project_id ? Number(orig.project_id) : null,
+            excessCredit,
+            refundMethod: body.excessRefundMethod ?? defaultExcessMethod,
+            managerApproval: body.managerApproval,
+          },
+          req.authUser!
+        );
+      }
 
       ctx.db
         .prepare('UPDATE returns SET exchange_order_id = ? WHERE id = ?')
         .run(Number(exchangeSale.order.id), Number(retRecord.id));
 
+      const updatedReturn = ctx.db.prepare('SELECT * FROM returns WHERE id = ?').get(Number(retRecord.id));
+
       return {
-        returnRecord: retRecord,
+        returnRecord: updatedReturn ?? retRecord,
         exchangeOrder: exchangeSale.order,
         returnCredit,
+        appliedCredit,
+        excessCredit,
+        debtReduced: excessSettlement.debtReduced,
+        refundedExcess: excessSettlement.cashOrBankRefund,
         newTotal,
         netDifference: netDiff,
       };

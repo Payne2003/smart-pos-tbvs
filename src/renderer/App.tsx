@@ -5,6 +5,7 @@ import type { StoreSettings, SystemHealth } from '@shared/types';
 import { api, initApiConfig } from '@renderer/lib/api';
 import { useAppStore } from '@renderer/store/appStore';
 import { AppShell } from '@renderer/components/layout/AppShell';
+import { ErrorBoundary } from '@renderer/components/layout/ErrorBoundary';
 import { ScreenLockOverlay } from '@renderer/components/layout/ScreenLockOverlay';
 import {
   BrandLogo,
@@ -116,9 +117,34 @@ const PageRouter: React.FC = () => {
 };
 
 const Bootstrapper: React.FC = () => {
-  const { booted, setBooted, health, setHealth, user, settings, setSettings, screenLocked, setScreenLocked } =
-    useAppStore();
+  const {
+    booted,
+    setBooted,
+    health,
+    setHealth,
+    user,
+    settings,
+    setSettings,
+    activePage,
+    setActivePage,
+    screenLocked,
+    setScreenLocked,
+    addToast,
+  } = useAppStore();
   const [bootError, setBootError] = useState<string | null>(null);
+
+  // Global fallback error toast so no async API rejection ever fails silently
+  useEffect(() => {
+    const onUnhandled = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason || 'Lỗi không xác định');
+      if (!msg) return;
+      event.preventDefault();
+      addToast({ type: 'error', title: 'Thao tác chưa hoàn tất', message: msg });
+    };
+    window.addEventListener('unhandledrejection', onUnhandled);
+    return () => window.removeEventListener('unhandledrejection', onUnhandled);
+  }, [addToast]);
 
   // Idle auto-lock screen watcher (Mindmap 11: "Tự khóa màn hình")
   useEffect(() => {
@@ -208,9 +234,11 @@ const Bootstrapper: React.FC = () => {
   return (
     <>
       <AppShell>
-        <React.Suspense fallback={<div role="status" className="p-5">Đang tải...</div>}>
-          <PageRouter />
-        </React.Suspense>
+        <ErrorBoundary resetKey={activePage} onGoHome={() => setActivePage('pos')}>
+          <React.Suspense fallback={<div role="status" className="p-5 text-xs text-ink-secondary">Đang tải màn hình...</div>}>
+            <PageRouter />
+          </React.Suspense>
+        </ErrorBoundary>
       </AppShell>
       <ScreenLockOverlay locked={screenLocked} onUnlocked={() => setScreenLocked(false)} />
       <ToastContainer />
@@ -221,9 +249,11 @@ const Bootstrapper: React.FC = () => {
 };
 
 export const App: React.FC = () => (
-  <QueryClientProvider client={queryClient}>
-    <React.Suspense fallback={<div role="status" className="p-5">Đang tải...</div>}>
-      <Bootstrapper />
-    </React.Suspense>
-  </QueryClientProvider>
+  <ErrorBoundary>
+    <QueryClientProvider client={queryClient}>
+      <React.Suspense fallback={<div role="status" className="p-5 text-xs text-ink-secondary">Đang tải...</div>}>
+        <Bootstrapper />
+      </React.Suspense>
+    </QueryClientProvider>
+  </ErrorBoundary>
 );

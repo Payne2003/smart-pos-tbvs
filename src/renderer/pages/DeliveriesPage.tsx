@@ -178,13 +178,17 @@ export const DeliveriesPage: React.FC = () => {
               disabled={failReason.trim().length < 2}
               onClick={async () => {
                 if (!failTarget) return;
-                await api.post(`/api/deliveries/${failTarget.id}/fail`, {
-                  failedReason: failReason.trim(),
-                  rescheduledDate: rescheduledDate || undefined,
-                });
-                setFailTarget(null);
-                qc.invalidateQueries({ queryKey: ['deliveries-page'] });
-                addToast({ type: 'warning', title: 'Đã ghi nhận giao thất bại & chuyển hàng về khu Chờ kiểm tra' });
+                try {
+                  await api.post(`/api/deliveries/${failTarget.id}/fail`, {
+                    failedReason: failReason.trim(),
+                    rescheduledDate: rescheduledDate || undefined,
+                  });
+                  setFailTarget(null);
+                  qc.invalidateQueries({ queryKey: ['deliveries-page'] });
+                  addToast({ type: 'warning', title: 'Đã ghi nhận giao thất bại & chuyển hàng về khu Chờ kiểm tra' });
+                } catch (err) {
+                  addToast({ type: 'error', title: 'Không thể cập nhật giao thất bại', message: err instanceof Error ? err.message : String(err) });
+                }
               }}
             >
               Xác nhận
@@ -249,14 +253,18 @@ export const DeliveriesPage: React.FC = () => {
               variant="primary"
               onClick={async () => {
                 if (!photoTarget) return;
-                await api.put(`/api/deliveries/${photoTarget.id}/photos`, {
-                  preDeliveryPhoto: prePhoto,
-                  proofPhoto,
-                  receiverSignature: receiverSig,
-                });
-                setPhotoTarget(null);
-                qc.invalidateQueries({ queryKey: ['deliveries-page'] });
-                addToast({ type: 'success', title: 'Đã lưu ảnh & xác nhận giao hàng' });
+                try {
+                  await api.put(`/api/deliveries/${photoTarget.id}/photos`, {
+                    preDeliveryPhoto: prePhoto,
+                    proofPhoto,
+                    receiverSignature: receiverSig,
+                  });
+                  setPhotoTarget(null);
+                  qc.invalidateQueries({ queryKey: ['deliveries-page'] });
+                  addToast({ type: 'success', title: 'Đã lưu ảnh & xác nhận giao hàng' });
+                } catch (err) {
+                  addToast({ type: 'error', title: 'Lỗi lưu ảnh giao hàng', message: err instanceof Error ? err.message : String(err) });
+                }
               }}
             >
               Lưu hồ sơ ảnh

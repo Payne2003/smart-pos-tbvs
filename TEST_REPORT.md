@@ -2,7 +2,7 @@
 
 **Ngày kiểm thử**: 31/12/2026  
 **Môi trường kiểm thử**: Windows 11 x64 (`os=10.0.22621`), Node.js v22.23.5, Electron 35.7.5, SQLite `better-sqlite3` v11.8.1 (WAL mode)  
-**Bản đóng gói kiểm chứng**: `release/SmartPOS-Setup.exe` (93.824.707 bytes ≈ 89,48 MB — bản Enterprise v1.1)
+**Bản đóng gói kiểm chứng**: `release/SmartPOS-Setup.exe` (93.705.379 bytes ≈ 89,36 MB — bản Hardening `v1.0.2`)
 
 ---
 
@@ -15,7 +15,8 @@
 | Electron & Fastify Backend Bundle | `npm run build:backend` | **PASS** (`dist-electron/main.cjs`, `preload.cjs`, `dist-server/server.cjs`) |
 | Suite 1: Core Business & Mindmap 02 | `tests/core-business.test.ts` (6 tests) | **6/6 PASS** |
 | Suite 2: Extended Section 21 Scenarios | `tests/extended-scenarios.test.ts` (6 tests) | **6/6 PASS** |
-| Suite 3: Direct Core Service & P0/P1 Unit Tests | `tests/services-unit.test.ts` (7 tests — phủ trực tiếp `inventory.service.ts`, `pricing.service.ts`, `sales.service.ts`, `backup.ts`, `scheduler.ts`, `paths.ts` và toàn bộ API nâng cấp) | **7/7 PASS (Tổng 19/19 PASS)** |
+| Suite 3: Direct Core Service, Return Integrity & Exchange RBAC Unit Tests | `tests/services-unit.test.ts` (18 tests — phủ trực tiếp `inventory.service.ts`, `pricing.service.ts`, `sales.service.ts`, `settleExchangeExcess`, `backup.ts`, `scheduler.ts`, `paths.ts`, giới hạn trả hàng, duyệt hoàn tiền, đổi hàng nâng cấp/hạ cấp) | **18/18 PASS (Tổng 30/30 PASS)** |
+| Playwright Electron Desktop E2E Smoke Test | `npm run test:electron` (`scripts/electron-smoke.mjs` trên `release/win-unpacked/SMART POS.exe` `v1.0.2`) | **PASS (20/20 màn hình render sạch, 0 `pageerror`, 0 HTTP `>= 400`, Electron CSP + ErrorBoundary + khóa/mở khóa + lọc NV Báo cáo + `PRAGMA integrity_check = ok`)** |
 | Packaged Binary API & Native ABI Test | `release/win-unpacked/SMART POS.exe` (`ELECTRON_RUN_AS_NODE=1`) | **PASS** (`HEALTH_OK=true`, `INTEGRITY=true`, `UNLOCK_OK=true`, `52 permissions`, Electron 35 ABI `133` chuẩn) |
 | Packaged Desktop GUI Full Launch | `release/win-unpacked/SMART POS.exe` | **PASS** (`ALIVE=True`, tự khởi chạy `utilityProcess` ẩn, tạo đủ 7 thư mục & `smartpos.db` trong **1.942 ms** — mục tiêu `< 5.000 ms`) |
 

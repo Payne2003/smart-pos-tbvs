@@ -47,6 +47,8 @@ export interface CreateSalesInput {
   dueDate?: string | null;
   notes?: string;
   idempotencyKey?: string;
+  // Optional non-cash credit from a linked return/exchange (does not reduce unit price or gross profit)
+  exchangeCreditAmount?: number;
   // Optional manager approval for floor price or debt limit override
   managerApproval?: {
     username: string;
@@ -353,7 +355,12 @@ export function createOrderOrInvoice(
   }
 
   // 3. Debt limit check for immediate POS invoice with unpaid balance
-  const posUnpaidDebt = input.docType === 'pos_invoice' ? Math.max(0, grandTotal - paidNow) : 0;
+  const exchangeCreditApplied =
+    input.docType === 'pos_invoice'
+      ? Math.min(grandTotal, Math.max(0, toIntVND(input.exchangeCreditAmount ?? 0)))
+      : 0;
+  const netPayableAfterCredit = Math.max(0, grandTotal - exchangeCreditApplied);
+  const posUnpaidDebt = input.docType === 'pos_invoice' ? Math.max(0, netPayableAfterCredit - paidNow) : 0;
   if (posUnpaidDebt > 0) {
     if (!input.customerId) {
       const err = new Error('Không thể ghi nợ cho Khách lẻ. Vui lòng chọn hoặc tạo hồ sơ khách hàng.') as Error & {
@@ -447,8 +454,8 @@ export function createOrderOrInvoice(
     const deliveredGoodsTotal = isPos ? goodsNetTotal + taxAmount : 0;
     const confirmedServiceTotal = isPos ? shippingFee + installFee : 0;
     const depositReceived = !isPos ? paidNow : 0;
-    const paidTotal = paidNow;
-    const debtAmount = isPos ? Math.max(0, grandTotal - paidNow) : 0;
+    const paidTotal = isPos ? Math.min(grandTotal, paidNow + exchangeCreditApplied) : paidNow;
+    const debtAmount = isPos ? Math.max(0, netPayableAfterCredit - paidNow) : 0;
     const grossProfit = goodsNetTotal - orderCostTotal;
 
     const status = isPos ? 'completed' : 'confirmed';
@@ -456,7 +463,7 @@ export function createOrderOrInvoice(
     const paymentStatus = isPos
       ? debtAmount === 0
         ? 'paid'
-        : paidNow > 0
+        : paidTotal > 0
           ? 'partial'
           : 'unpaid'
       : depositReceived > 0
@@ -617,8 +624,8 @@ export function createOrderOrInvoice(
     let paymentId: number | null = null;
     if (paidNow > 0) {
       const tendered = Math.max(paidNow, toIntVND(input.tenderedAmount ?? paidNow));
-      const changeAmt = isPos && cashAmt > 0 ? Math.max(0, tendered - grandTotal) : 0;
-      const effectiveCashIn = isPos ? Math.min(cashAmt, Math.max(0, grandTotal - bankAmt - cardAmt)) : cashAmt;
+      const changeAmt = isPos && cashAmt > 0 ? Math.max(0, tendered - netPayableAfterCredit) : 0;
+      const effectiveCashIn = isPos ? Math.min(cashAmt, Math.max(0, netPayableAfterCredit - bankAmt - cardAmt)) : cashAmt;
       const method =
         input.paymentMethod ??
         ([effectiveCashIn > 0, bankAmt > 0, cardAmt > 0].filter(Boolean).length > 1
@@ -661,7 +668,7 @@ export function createOrderOrInvoice(
     if (input.customerId) {
       if (isPos) {
         db.prepare('UPDATE customers SET total_spent = total_spent + ? WHERE id = ?').run(
-          grandTotal,
+          netPayableAfterCredit,
           input.customerId
         );
         if (debtAmount > 0) {
@@ -1456,6 +1463,84 @@ export function processReturnOrder(
   });
 
   return tx();
+}
+
+export function settleExchangeExcess(
+  ctx: AppContext,
+  params: {
+    returnId: number;
+    returnCode: string;
+    originalOrderId: number;
+    originalOrderCode: string;
+    originalOrderDebt: number;
+    customerId: number | null;
+    projectId: number | null;
+    excessCredit: number;
+    refundMethod: 'cash' | 'bank_qr' | 'reduce_debt';
+    managerApproval?: { username: string; secret: string };
+  },
+  user: AuthUser
+): { debtReduced: number; cashOrBankRefund: number; approvedBy: number | null } {
+  const excess = Math.max(0, toIntVND(params.excessCredit));
+  if (excess <= 0) {
+    return { debtReduced: 0, cashOrBankRefund: 0, approvedBy: null };
+  }
+
+  const db = ctx.db;
+  const { debtReduced, cashOrBankRefund } = calculateReturnSettlement(
+    excess,
+    params.originalOrderDebt,
+    params.refundMethod
+  );
+  const approvedBy =
+    cashOrBankRefund > 0 ? requireRefundApproval(ctx, user, params.managerApproval) : null;
+
+  if (debtReduced > 0 && params.customerId) {
+    db.prepare('UPDATE sales_orders SET debt_amount = MAX(0, debt_amount - ?) WHERE id = ?').run(
+      debtReduced,
+      params.originalOrderId
+    );
+    appendCustomerDebtLedger(db, {
+      customerId: params.customerId,
+      projectId: params.projectId,
+      orderId: params.originalOrderId,
+      entryType: 'return_credit',
+      debtDelta: -debtReduced,
+      depositDelta: 0,
+      note: `Giảm công nợ từ chênh lệch thừa đổi hàng ${params.returnCode}`,
+      createdBy: user.id,
+    });
+  }
+
+  if (cashOrBankRefund > 0) {
+    const openShift = db
+      .prepare("SELECT id FROM shifts WHERE user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1")
+      .get(user.id) as { id: number } | undefined;
+    const isBank = params.refundMethod === 'bank_qr';
+    recordPaymentAndCashbook(db, {
+      paymentType: 'refund',
+      direction: 'out',
+      method: isBank ? 'bank_qr' : 'cash',
+      cashAmount: isBank ? 0 : cashOrBankRefund,
+      bankAmount: isBank ? cashOrBankRefund : 0,
+      cardAmount: 0,
+      customerId: params.customerId,
+      orderId: params.originalOrderId,
+      shiftId: openShift?.id ?? null,
+      referenceCode: params.returnCode,
+      category: 'Hoàn chênh lệch đổi hàng',
+      note: `Hoàn tiền thừa đổi hàng ${params.returnCode} (Đơn ${params.originalOrderCode})`,
+      createdBy: user.id,
+    });
+  }
+
+  db.prepare(
+    `UPDATE returns
+     SET refund_method = ?, refund_amount = ?, debt_reduced_amount = ?, approved_by = COALESCE(?, approved_by)
+     WHERE id = ?`
+  ).run(params.refundMethod, cashOrBankRefund, debtReduced, approvedBy, params.returnId);
+
+  return { debtReduced, cashOrBankRefund, approvedBy };
 }
 
 /**

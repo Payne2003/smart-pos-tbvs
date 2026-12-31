@@ -1,6 +1,6 @@
 {
   "name": "smart-pos",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "SMART POS - Phần mềm quản lý bán hàng thiết bị vệ sinh chuyên nghiệp (Offline Windows Desktop)",
   "author": "SMART POS Team",
   "license": "UNLICENSED",
@@ -21,7 +21,7 @@
     "rebuild:electron": "electron-builder install-app-deps",
     "start:electron": "npm run build:renderer && npm run build:backend && electron .",
     "dist:win": "npm run build && node -e \"require('fs').rmSync('node_modules/better-sqlite3/build',{recursive:true,force:true})\" && electron-builder --win nsis --x64",
-    "dist:dir": "npm run build && electron-builder --win dir --x64"
+    "dist:dir": "npm run build && node -e \"require('fs').rmSync('node_modules/better-sqlite3/build',{recursive:true,force:true})\" && electron-builder --win dir --x64"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.2",
