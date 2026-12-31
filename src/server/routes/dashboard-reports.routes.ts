@@ -297,10 +297,22 @@ export function registerDashboardReportsRoutes(app: FastifyInstance, ctx: AppCon
 
   // Decision Reports (by brand, SKU, staff, project, inventory aging 30/60/90 days)
   app.get('/api/reports/summary', { preHandler: ctx.requirePermission(PERMISSIONS.REPORTS_VIEW) }, async (req) => {
-    const q = req.query as { fromDate?: string; toDate?: string };
+    const q = req.query as { fromDate?: string; toDate?: string; brandId?: string; staffId?: string };
     const { start, end } = resolveDateRange('custom', q.fromDate || '2000-01-01', q.toDate || '2099-12-31');
     const db = ctx.db;
     const canSeeProfit = req.authUser!.permissions.includes(PERMISSIONS.VIEW_PROFIT);
+
+    const extraConds: string[] = [];
+    const extraArgs: unknown[] = [];
+    if (q.brandId) {
+      extraConds.push('p.brand_id = ?');
+      extraArgs.push(Number(q.brandId));
+    }
+    if (q.staffId) {
+      extraConds.push('o.created_by = ?');
+      extraArgs.push(Number(q.staffId));
+    }
+    const extraWhere = extraConds.length ? `AND ${extraConds.join(' AND ')}` : '';
 
     const byProduct = db
       .prepare(
@@ -313,11 +325,11 @@ export function registerDashboardReportsRoutes(app: FastifyInstance, ctx: AppCon
          JOIN sales_orders o ON o.id = oi.order_id
          JOIN products p ON p.id = oi.product_id
          LEFT JOIN brands b ON b.id = p.brand_id
-         WHERE o.status != 'cancelled' AND date(o.created_at) BETWEEN date(?) AND date(?)
+         WHERE o.status != 'cancelled' AND date(o.created_at) BETWEEN date(?) AND date(?) ${extraWhere}
          GROUP BY oi.product_id
          ORDER BY revenue DESC LIMIT 200`
       )
-      .all(start, end) as Array<Record<string, unknown>>;
+      .all(start, end, ...extraArgs) as Array<Record<string, unknown>>;
 
     const byProject = db
       .prepare(

@@ -30,6 +30,7 @@ interface AppState {
   toasts: ToastItem[];
   printPreview: PrintPreviewState | null;
   paymentSuccessText: string | null;
+  screenLocked: boolean;
 
   setBooted: (booted: boolean) => void;
   setHealth: (health: SystemHealth | null) => void;
@@ -43,6 +44,7 @@ interface AppState {
   openPrintPreview: (preview: Omit<PrintPreviewState, 'open'>) => void;
   closePrintPreview: () => void;
   triggerPaymentSuccess: (text: string) => void;
+  setScreenLocked: (locked: boolean) => void;
   hasPermission: (perm: PermissionCode) => boolean;
 }
 
@@ -57,6 +59,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   toasts: [],
   printPreview: null,
   paymentSuccessText: null,
+  screenLocked: false,
 
   setBooted: (booted) => set({ booted }),
   setHealth: (health) => set({ health }),
@@ -96,6 +99,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ paymentSuccessText: text });
     setTimeout(() => set({ paymentSuccessText: null }), 1600);
   },
+  setScreenLocked: (screenLocked) => set({ screenLocked }),
 
   hasPermission: (perm) => {
     const u = get().user;

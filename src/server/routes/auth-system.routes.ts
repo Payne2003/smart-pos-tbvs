@@ -260,6 +260,21 @@ export function registerAuthSystemRoutes(app: FastifyInstance, ctx: AppContext):
     };
   });
 
+  app.post('/api/auth/unlock', { preHandler: ctx.requireAuth }, async (req, reply) => {
+    const body = z.object({ secret: z.string().min(1) }).parse(req.body);
+    const row = ctx.db
+      .prepare('SELECT password_hash, approval_pin_hash FROM users WHERE id = ?')
+      .get(req.authUser!.id) as { password_hash: string; approval_pin_hash: string | null } | undefined;
+    const valid =
+      row &&
+      (verifyPassword(body.secret, row.password_hash) ||
+        (row.approval_pin_hash ? verifyPassword(body.secret, row.approval_pin_hash) : false));
+    if (!valid) {
+      return reply.code(401).send({ error: 'INVALID_SECRET', message: 'Mật khẩu hoặc mã PIN mở khóa không đúng.' });
+    }
+    return { ok: true };
+  });
+
   app.post('/api/auth/verify-approval', { preHandler: ctx.requireAuth }, async (req, reply) => {
     const body = z
       .object({

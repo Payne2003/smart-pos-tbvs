@@ -10,15 +10,17 @@ import { registerInventoryPurchasingRoutes } from './routes/inventory-purchasing
 import { registerSalesFinanceRoutes } from './routes/sales-finance.routes';
 import { registerCrmFulfillmentRoutes } from './routes/crm-fulfillment.routes';
 import { registerDashboardReportsRoutes } from './routes/dashboard-reports.routes';
+import { startDailyBackupScheduler, type DailyBackupScheduler } from './db/scheduler';
 
 export interface CreateServerOptions {
   profileMode?: ProfileMode;
   sessionSecret: string;
+  enableAutoBackupScheduler?: boolean;
 }
 
 export async function createServer(
   options: CreateServerOptions
-): Promise<{ app: FastifyInstance; ctx: AppContext }> {
+): Promise<{ app: FastifyInstance; ctx: AppContext; backupScheduler: DailyBackupScheduler | null }> {
   const ctx = new AppContext(options.profileMode ?? 'production', options.sessionSecret);
 
   const app = Fastify({
@@ -87,5 +89,12 @@ export async function createServer(
   registerCrmFulfillmentRoutes(app, ctx);
   registerDashboardReportsRoutes(app, ctx);
 
-  return { app, ctx };
+  const backupScheduler =
+    options.enableAutoBackupScheduler !== false ? startDailyBackupScheduler(ctx) : null;
+
+  app.addHook('onClose', async () => {
+    backupScheduler?.stop();
+  });
+
+  return { app, ctx, backupScheduler };
 }

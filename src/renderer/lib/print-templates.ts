@@ -352,3 +352,24 @@ export function buildWarrantyTicketHtml(settings: StoreSettings, w: Record<strin
     </div>
   </body></html>`;
 }
+
+export function buildLocationLabelHtml(
+  locations: Array<{ location_code: string; warehouse_name?: string; zone: string; aisle: string; rack: string; bin: string; description?: string }>
+): string {
+  const cards = locations
+    .map(
+      (loc) => `
+      <div style="border:2px solid #0866E8;border-radius:8px;padding:10px;width:240px;text-align:center;page-break-inside:avoid">
+        <div style="font-size:11px;font-weight:700;color:#0849B5;text-transform:uppercase">${loc.warehouse_name || 'VỊ TRÍ KHO'}</div>
+        <div style="font-size:20px;font-weight:800;letter-spacing:1px;margin:4px 0">${loc.location_code}</div>
+        <div style="margin:4px 0">${generateBarcodeSvg(loc.location_code)}</div>
+        <div style="font-size:11px;color:#475569">Khu ${loc.zone} • Dãy ${loc.aisle} • Kệ ${loc.rack} • Ô ${loc.bin}</div>
+        ${loc.description ? `<div style="font-size:10px;color:#64748B;margin-top:2px">${loc.description}</div>` : ''}
+      </div>`
+    )
+    .join('');
+
+  return `<!doctype html><html lang="vi"><head><meta charset="utf-8"><style>
+    body{font-family:'Segoe UI',Arial,sans-serif;margin:0;padding:10px;display:flex;flex-wrap:wrap;gap:12px}
+  </style></head><body>${cards}</body></html>`;
+}

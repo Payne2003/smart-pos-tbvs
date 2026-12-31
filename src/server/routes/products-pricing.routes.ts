@@ -1255,4 +1255,25 @@ export function registerProductsPricingRoutes(app: FastifyInstance, ctx: AppCont
       .run(customerId, body.product_id, toIntVND(body.price), body.effective_from ?? null, body.effective_to ?? null, req.authUser!.id);
     return { ok: true };
   });
+
+  app.delete('/api/customers/:id/price-overrides/:productId', { preHandler: ctx.requirePermission(PERMISSIONS.PRICING_MANAGE) }, async (req) => {
+    const { id, productId } = req.params as { id: string; productId: string };
+    ctx.db
+      .prepare('DELETE FROM customer_price_overrides WHERE customer_id = ? AND product_id = ?')
+      .run(Number(id), Number(productId));
+    return { ok: true };
+  });
+
+  app.get('/api/products/:id/serials/available', { preHandler: ctx.requireAuth }, async (req) => {
+    const productId = Number((req.params as { id: string }).id);
+    const warehouseId = (req.query as { warehouseId?: string }).warehouseId;
+    if (warehouseId) {
+      return ctx.db
+        .prepare("SELECT * FROM product_serials WHERE product_id = ? AND warehouse_id = ? AND status = 'in_stock' ORDER BY id ASC")
+        .all(productId, Number(warehouseId));
+    }
+    return ctx.db
+      .prepare("SELECT * FROM product_serials WHERE product_id = ? AND status = 'in_stock' ORDER BY id ASC")
+      .all(productId);
+  });
 }

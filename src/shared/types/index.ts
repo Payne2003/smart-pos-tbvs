@@ -41,6 +41,7 @@ export interface StoreSettings {
   setup_completed: boolean;
   profile_mode: 'production' | 'demo';
   auto_launch_windows: boolean;
+  idle_lock_minutes: number;
 }
 
 export interface SystemHealth {

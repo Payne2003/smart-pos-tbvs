@@ -249,6 +249,17 @@ export const SettingsPage: React.FC = () => {
                 <option value="dark">Dark Mode</option>
               </Select>
             </div>
+            <div className="flex items-center gap-2">
+              <label className="font-semibold">Tự động khóa màn hình sau (phút, 0 = tắt):</label>
+              <Input
+                type="number"
+                min={0}
+                max={240}
+                value={draft.idle_lock_minutes ?? 15}
+                onChange={(e) => setDraft({ ...draft, idle_lock_minutes: Math.max(0, Number(e.target.value) || 0) })}
+                className="w-20 h-8 text-xs text-center font-bold"
+              />
+            </div>
           </div>
         </Card>
       )}
@@ -288,6 +299,10 @@ export const SettingsPage: React.FC = () => {
             <label className="flex items-center gap-2 cursor-pointer pt-1">
               <input type="checkbox" checked={draft.silent_print} onChange={(e) => setDraft({ ...draft, silent_print: e.target.checked })} />
               <span>In trực tiếp không hiện hộp thoại chọn máy in</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={draft.cash_drawer_enabled} onChange={(e) => setDraft({ ...draft, cash_drawer_enabled: e.target.checked })} />
+              <span>Tự động bật ngăn kéo tiền (ESC/POS Win32 Raw) khi thu tiền mặt</span>
             </label>
             <div className="flex flex-wrap gap-2 pt-2">
               <Button variant="primary" size="sm" onClick={handleTestPrint}><Printer className="w-4 h-4" /> In thử hóa đơn tiếng Việt</Button>

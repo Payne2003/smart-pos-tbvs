@@ -1294,4 +1294,35 @@ export function registerInventoryPurchasingRoutes(app: FastifyInstance, ctx: App
     });
     return tx();
   });
+
+  // Supplier purchase price comparison for a product (Mindmap 06: "So giá gần nhất, thời gian giao và điều kiện đổi vỡ")
+  app.get('/api/suppliers/price-comparison', { preHandler: ctx.requirePermission(PERMISSIONS.PURCHASING_VIEW) }, async (req) => {
+    const productId = Number((req.query as { productId?: string }).productId || 0);
+    if (!productId) return [];
+    return ctx.db
+      .prepare(
+        `WITH all_prices AS (
+           SELECT po.supplier_id, poi.unit_price as last_unit_price, po.code as last_po_code, po.created_at as last_order_date
+           FROM purchase_order_items poi
+           JOIN purchase_orders po ON po.id = poi.purchase_order_id
+           WHERE poi.product_id = ? AND po.status != 'cancelled'
+           UNION ALL
+           SELECT gr.supplier_id, gri.unit_price as last_unit_price, gr.code as last_po_code, gr.created_at as last_order_date
+           FROM goods_receipt_items gri
+           JOIN goods_receipts gr ON gr.id = gri.goods_receipt_id
+           WHERE gri.product_id = ?
+         ),
+         ranked AS (
+           SELECT ap.*, ROW_NUMBER() OVER (PARTITION BY ap.supplier_id ORDER BY ap.last_order_date DESC) as rn
+           FROM all_prices ap
+         )
+         SELECT s.id as supplier_id, s.name as supplier_name, s.payment_terms_days, s.breakage_policy,
+                r.last_unit_price, r.last_po_code, r.last_order_date
+         FROM ranked r
+         JOIN suppliers s ON s.id = r.supplier_id
+         WHERE r.rn = 1
+         ORDER BY r.last_unit_price ASC`
+      )
+      .all(productId, productId);
+  });
 }

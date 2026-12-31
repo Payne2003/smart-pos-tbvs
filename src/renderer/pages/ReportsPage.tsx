@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Building, Download, Package, TrendingUp } from 'lucide-react';
 import { api } from '@renderer/lib/api';
 import { useAppStore } from '@renderer/store/appStore';
-import { Badge, Button, Card, Input, cn } from '@renderer/components/ui/Primitives';
+import { Badge, Button, Card, Input, Select, cn } from '@renderer/components/ui/Primitives';
 import { formatVND } from '@shared/utils/vietnamese';
 
 export const ReportsPage: React.FC = () => {
@@ -12,6 +12,8 @@ export const ReportsPage: React.FC = () => {
   const canSeeProfit = hasPermission('sensitive.view_profit');
 
   const [tab, setTab] = useState<'products' | 'projects' | 'aging'>('products');
+  const [brandId, setBrandId] = useState('');
+  const [staffId, setStaffId] = useState('');
   const [fromDate, setFromDate] = useState(() => {
     const d = new Date();
     d.setDate(1);
@@ -19,14 +21,28 @@ export const ReportsPage: React.FC = () => {
   });
   const [toDate, setToDate] = useState(() => new Date().toISOString().slice(0, 10));
 
+  const { data: brands = [] } = useQuery({
+    queryKey: ['brands'],
+    queryFn: () => api.get<Array<{ id: number; name: string }>>('/api/brands'),
+  });
+  const { data: staffList = [] } = useQuery({
+    queryKey: ['report-staff-list'],
+    queryFn: () => api.get<Array<{ id: number; full_name: string }>>('/api/users'),
+    enabled: hasPermission('staff.view'),
+  });
+
+  const reportParams = new URLSearchParams({ fromDate, toDate });
+  if (brandId) reportParams.set('brandId', brandId);
+  if (staffId) reportParams.set('staffId', staffId);
+
   const { data } = useQuery({
-    queryKey: ['reports-summary', fromDate, toDate],
+    queryKey: ['reports-summary', reportParams.toString()],
     queryFn: () =>
       api.get<{
         byProduct: Array<Record<string, unknown>>;
         byProject: Array<Record<string, unknown>>;
         agingItems: Array<Record<string, unknown>>;
-      }>(`/api/reports/summary?fromDate=${fromDate}&toDate=${toDate}`),
+      }>(`/api/reports/summary?${reportParams.toString()}`),
   });
 
   return (
@@ -39,6 +55,16 @@ export const ReportsPage: React.FC = () => {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <Select value={brandId} onChange={(e) => setBrandId(e.target.value)} className="w-40 h-9 text-xs">
+            <option value="">Tất cả thương hiệu</option>
+            {brands.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+          </Select>
+          {staffList.length > 0 && (
+            <Select value={staffId} onChange={(e) => setStaffId(e.target.value)} className="w-40 h-9 text-xs">
+              <option value="">Tất cả nhân viên</option>
+              {staffList.map((u) => <option key={u.id} value={u.id}>{u.full_name}</option>)}
+            </Select>
+          )}
           <Input type="date" value={fromDate} onChange={(e) => setFromDate(e.target.value)} className="w-36 h-9 text-xs" />
           <span className="text-xs text-ink-secondary">→</span>
           <Input type="date" value={toDate} onChange={(e) => setToDate(e.target.value)} className="w-36 h-9 text-xs" />
@@ -46,7 +72,7 @@ export const ReportsPage: React.FC = () => {
             <Button
               variant="primary"
               size="sm"
-              onClick={() => api.downloadFile(`/api/reports/export?fromDate=${fromDate}&toDate=${toDate}`, `SmartPOS-BaoCao-${fromDate}-${toDate}.xlsx`)}
+              onClick={() => api.downloadFile(`/api/reports/export?${reportParams.toString()}`, `SmartPOS-BaoCao-${fromDate}-${toDate}.xlsx`)}
             >
               <Download className="w-4 h-4" /> Xuất Excel kế toán
             </Button>

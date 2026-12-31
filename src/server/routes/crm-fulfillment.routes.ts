@@ -10,6 +10,7 @@ import {
   deliverOrderBatch,
   processReturnOrder,
 } from '../services/sales.service';
+import { expandProductForStock, mutateStock } from '../services/inventory.service';
 
 export function registerCrmFulfillmentRoutes(app: FastifyInstance, ctx: AppContext): void {
   // ==========================================================
@@ -534,6 +535,180 @@ export function registerCrmFulfillmentRoutes(app: FastifyInstance, ctx: AppConte
     const id = Number((req.params as { id: string }).id);
     ctx.db.prepare('UPDATE deliveries SET cod_reconciled = 1 WHERE id = ?').run(id);
     return { ok: true };
+  });
+
+  // Delivery failed -> move items to inspection zone & reschedule (Mindmap 08)
+  app.post('/api/deliveries/:id/fail', { preHandler: ctx.requirePermission(PERMISSIONS.DELIVERY_MANAGE) }, async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const body = z
+      .object({
+        failedReason: z.string().min(2),
+        rescheduledDate: z.string().optional(),
+      })
+      .parse(req.body);
+
+    const tx = ctx.db.transaction(() => {
+      const del = ctx.db.prepare('SELECT * FROM deliveries WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+      if (!del) throw new Error('Không tìm thấy phiếu giao hàng.');
+      if (del.status === 'failed' || del.status === 'rescheduled') {
+        throw new Error('Phiếu giao này đã được đánh dấu thất bại/hẹn lại trước đó.');
+      }
+
+      const items = ctx.db.prepare('SELECT * FROM delivery_items WHERE delivery_id = ?').all(id) as Array<
+        Record<string, unknown>
+      >;
+      for (const item of items) {
+        const qty = Number(item.qty_delivered || item.qty_planned);
+        if (qty <= 0) continue;
+        // Return failed delivery goods into inspection zone until verified
+        for (const comp of expandProductForStock(ctx.db, Number(item.product_id), qty)) {
+          mutateStock(ctx.db, {
+            productId: comp.productId,
+            warehouseId: Number(del.warehouse_id),
+            bucket: 'inspection',
+            qtyDelta: comp.qty,
+            voucherType: 'delivery_failed_return',
+            voucherId: id,
+            voucherCode: `FAIL-${del.code}`,
+            unitCost: comp.costPrice,
+            reason: `Giao hàng thất bại đưa về khu kiểm tra: ${body.failedReason}`,
+            createdBy: req.authUser!.id,
+          });
+        }
+        ctx.db
+          .prepare('UPDATE sales_order_items SET qty_delivered = MAX(0, qty_delivered - ?) WHERE id = ?')
+          .run(qty, Number(item.order_item_id));
+      }
+
+      const nextStatus = body.rescheduledDate ? 'rescheduled' : 'failed';
+      ctx.db
+        .prepare('UPDATE deliveries SET status = ?, failed_reason = ?, scheduled_date = COALESCE(?, scheduled_date) WHERE id = ?')
+        .run(nextStatus, body.failedReason, body.rescheduledDate ?? null, id);
+
+      ctx.db
+        .prepare("UPDATE sales_orders SET delivery_status = 'partial', status = 'partial_delivered' WHERE id = ?")
+        .run(Number(del.order_id));
+
+      return ctx.db.prepare('SELECT * FROM deliveries WHERE id = ?').get(id);
+    });
+    return tx();
+  });
+
+  app.put('/api/deliveries/:id/photos', { preHandler: ctx.requirePermission(PERMISSIONS.DELIVERY_MANAGE) }, async (req) => {
+    const id = Number((req.params as { id: string }).id);
+    const body = z
+      .object({
+        preDeliveryPhoto: z.string().optional(),
+        proofPhoto: z.string().optional(),
+        receiverSignature: z.string().optional(),
+      })
+      .parse(req.body);
+    ctx.db
+      .prepare(
+        `UPDATE deliveries
+         SET pre_delivery_photo = COALESCE(?, pre_delivery_photo),
+             proof_photo = COALESCE(?, proof_photo),
+             receiver_signature = COALESCE(?, receiver_signature)
+         WHERE id = ?`
+      )
+      .run(body.preDeliveryPhoto ?? null, body.proofPhoto ?? null, body.receiverSignature ?? null, id);
+    return { ok: true };
+  });
+
+  // Link short sales order item to a Purchase Order & expected arrival date (Mindmap 07)
+  app.post('/api/sales/orders/:id/link-po', { preHandler: ctx.requirePermission(PERMISSIONS.ORDERS_MANAGE) }, async (req) => {
+    const orderId = Number((req.params as { id: string }).id);
+    const body = z
+      .object({
+        orderItemId: z.number().int().positive(),
+        linkedPoId: z.number().int().positive(),
+        expectedArrivalDate: z.string().optional(),
+      })
+      .parse(req.body);
+    ctx.db
+      .prepare('UPDATE sales_order_items SET linked_po_id = ?, expected_arrival_date = ? WHERE id = ? AND order_id = ?')
+      .run(body.linkedPoId, body.expectedArrivalDate ?? null, body.orderItemId, orderId);
+    return { ok: true };
+  });
+
+  // One-step Product Exchange with net price difference settlement (Mindmap 08)
+  app.post('/api/returns/exchange', { preHandler: ctx.requirePermission(PERMISSIONS.RETURNS_MANAGE) }, async (req) => {
+    const body = z
+      .object({
+        originalOrderId: z.number().int().positive(),
+        returnItems: z
+          .array(
+            z.object({
+              orderItemId: z.number().int().positive(),
+              quantity: z.number().int().positive(),
+              condition: z.enum(['sellable', 'defective', 'inspection']).default('sellable'),
+            })
+          )
+          .min(1),
+        newItems: z
+          .array(
+            z.object({
+              productId: z.number().int().positive(),
+              qty: z.number().int().positive(),
+              unitPrice: z.number().min(0),
+            })
+          )
+          .min(1),
+        reason: z.string().min(2),
+        cashPaidDiff: z.number().min(0).default(0),
+        bankPaidDiff: z.number().min(0).default(0),
+        bankConfirmed: z.boolean().default(false),
+      })
+      .parse(req.body);
+
+    const orig = ctx.db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(body.originalOrderId) as Record<string, unknown> | undefined;
+    if (!orig) throw new Error('Không tìm thấy hóa đơn gốc.');
+
+    const retRecord = processReturnOrder(
+      ctx,
+      {
+        originalOrderId: body.originalOrderId,
+        returnType: 'exchange',
+        refundMethod: 'exchange_offset',
+        items: body.returnItems,
+        reason: body.reason,
+      },
+      req.authUser!
+    );
+
+    const returnCredit = Number(retRecord.total_return_value || 0);
+    const newTotal = body.newItems.reduce((s, i) => s + toIntVND(i.unitPrice) * i.qty, 0);
+    const netDiff = newTotal - returnCredit;
+
+    const exchangeSale = createOrderOrInvoice(
+      ctx,
+      {
+        docType: 'pos_invoice',
+        customerId: orig.customer_id ? Number(orig.customer_id) : null,
+        projectId: orig.project_id ? Number(orig.project_id) : null,
+        warehouseId: Number(orig.warehouse_id),
+        items: body.newItems,
+        orderDiscountType: 'amount',
+        orderDiscountValue: Math.min(newTotal, returnCredit),
+        cashAmount: netDiff > 0 ? Math.max(0, toIntVND(body.cashPaidDiff)) : 0,
+        bankAmount: netDiff > 0 ? Math.max(0, toIntVND(body.bankPaidDiff)) : 0,
+        bankConfirmed: body.bankConfirmed,
+        notes: `Đơn đổi hàng từ phiếu trả ${retRecord.code} (cấn trừ ${returnCredit}đ)`,
+      },
+      req.authUser!
+    );
+
+    ctx.db
+      .prepare('UPDATE returns SET exchange_order_id = ? WHERE id = ?')
+      .run(Number(exchangeSale.order.id), Number(retRecord.id));
+
+    return {
+      returnRecord: retRecord,
+      exchangeOrder: exchangeSale.order,
+      returnCredit,
+      newTotal,
+      netDifference: netDiff,
+    };
   });
 
   // ==========================================================

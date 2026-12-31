@@ -13,6 +13,7 @@ import {
   FlaskConical,
   HardDriveDownload,
   LayoutDashboard,
+  Lock,
   LogOut,
   Menu,
   Moon,
@@ -72,6 +73,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     toggleSidebar,
     setAuth,
     setSettings,
+    setScreenLocked,
     addToast,
     hasPermission,
   } = useAppStore();
@@ -364,6 +366,13 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               <div className="text-xs font-bold text-ink max-w-[130px] truncate">{user?.full_name}</div>
               <div className="text-[11px] text-ink-secondary">{user?.role_name}</div>
             </div>
+            <button
+              onClick={() => setScreenLocked(true)}
+              className="w-9 h-9 rounded-lg flex items-center justify-center text-ink-secondary hover:bg-warning-soft hover:text-amber-700"
+              title="Khóa màn hình nhanh"
+            >
+              <Lock className="w-4 h-4" />
+            </button>
             <button
               onClick={handleLogout}
               className="w-9 h-9 rounded-lg flex items-center justify-center text-ink-secondary hover:bg-danger-soft hover:text-danger"

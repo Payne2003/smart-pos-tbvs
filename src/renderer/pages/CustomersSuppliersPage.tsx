@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Building2, Edit3, Plus, Search, Users } from 'lucide-react';
+import { AlertTriangle, Building2, Edit3, Plus, Search, Tag, Trash2, Users } from 'lucide-react';
 import { api } from '@renderer/lib/api';
 import { useAppStore } from '@renderer/store/appStore';
 import { Badge, Button, Card, Input, Modal, Select } from '@renderer/components/ui/Primitives';
@@ -11,12 +11,16 @@ export const CustomersPage: React.FC = () => {
   const qc = useQueryClient();
   const { addToast, hasPermission } = useAppStore();
   const canManage = hasPermission('customers.manage');
+  const canManagePricing = hasPermission('pricing.manage');
 
   const [search, setSearch] = useState('');
   const [group, setGroup] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
   const [phoneDupWarning, setPhoneDupWarning] = useState('');
+  const [priceCustomer, setPriceCustomer] = useState<{ id: number; name: string } | null>(null);
+  const [overridePid, setOverridePid] = useState<number | ''>('');
+  const [overridePrice, setOverridePrice] = useState(0);
   const [form, setForm] = useState({
     name: '',
     phone: '',
@@ -41,6 +45,16 @@ export const CustomersPage: React.FC = () => {
   const { data: priceLists = [] } = useQuery({
     queryKey: ['price-lists'],
     queryFn: () => api.get<Array<{ id: number; name: string }>>('/api/price-lists'),
+  });
+  const { data: customerOverrides = [] } = useQuery({
+    queryKey: ['cust-modal-overrides', priceCustomer?.id],
+    queryFn: () => api.get<Array<Record<string, unknown>>>(`/api/customers/${priceCustomer?.id}/price-overrides`),
+    enabled: Boolean(priceCustomer),
+  });
+  const { data: prodOptions } = useQuery({
+    queryKey: ['cust-modal-products'],
+    queryFn: () => api.get<{ items: Array<{ id: number; sku: string; name: string; retail_price: number }> }>('/api/products?limit=200'),
+    enabled: Boolean(priceCustomer),
   });
 
   const checkPhone = async (phone: string) => {
@@ -141,31 +155,48 @@ export const CustomersPage: React.FC = () => {
                 </td>
                 <td className="p-3 text-center tabular-nums">{String(c.project_count)} CT / {String(c.order_count)} đơn</td>
                 <td className="p-3 text-right">
-                  {canManage && (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        setEditId(Number(c.id));
-                        setPhoneDupWarning('');
-                        setForm({
-                          name: String(c.name || ''),
-                          phone: String(c.phone || ''),
-                          email: String(c.email || ''),
-                          address: String(c.address || ''),
-                          tax_code: String(c.tax_code || ''),
-                          invoice_company_name: String(c.invoice_company_name || ''),
-                          customer_group: String(c.customer_group || 'retail'),
-                          price_list_id: c.price_list_id ? Number(c.price_list_id) : '',
-                          debt_limit: Number(c.debt_limit || 0),
-                          notes: String(c.notes || ''),
-                        });
-                        setModalOpen(true);
-                      }}
-                    >
-                      <Edit3 className="w-4 h-4" />
-                    </Button>
-                  )}
+                  <div className="inline-flex items-center gap-1">
+                    {hasPermission('pricing.view') && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        title="Giá riêng từng sản phẩm"
+                        onClick={() => {
+                          setPriceCustomer({ id: Number(c.id), name: String(c.name) });
+                          setOverridePid('');
+                          setOverridePrice(0);
+                        }}
+                      >
+                        <Tag className="w-4 h-4 text-primary" />
+                      </Button>
+                    )}
+                    {canManage && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        title="Chỉnh sửa hồ sơ"
+                        onClick={() => {
+                          setEditId(Number(c.id));
+                          setPhoneDupWarning('');
+                          setForm({
+                            name: String(c.name || ''),
+                            phone: String(c.phone || ''),
+                            email: String(c.email || ''),
+                            address: String(c.address || ''),
+                            tax_code: String(c.tax_code || ''),
+                            invoice_company_name: String(c.invoice_company_name || ''),
+                            customer_group: String(c.customer_group || 'retail'),
+                            price_list_id: c.price_list_id ? Number(c.price_list_id) : '',
+                            debt_limit: Number(c.debt_limit || 0),
+                            notes: String(c.notes || ''),
+                          });
+                          setModalOpen(true);
+                        }}
+                      >
+                        <Edit3 className="w-4 h-4" />
+                      </Button>
+                    )}
+                  </div>
                 </td>
               </tr>
             ))}
@@ -228,6 +259,101 @@ export const CustomersPage: React.FC = () => {
             <Button variant="primary" onClick={handleSave}>Lưu khách hàng</Button>
           </div>
         </div>
+      </Modal>
+      <Modal
+        open={Boolean(priceCustomer)}
+        onClose={() => setPriceCustomer(null)}
+        title={`Bảng giá riêng cho khách: ${priceCustomer?.name || ''}`}
+        size="lg"
+      >
+        {priceCustomer && (
+          <div className="space-y-4 text-xs">
+            {canManagePricing && (
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-end bg-surface-muted p-3 rounded-lg border border-border">
+                <div className="md:col-span-6">
+                  <label className="font-semibold block mb-1">Chọn sản phẩm</label>
+                  <Select
+                    value={overridePid}
+                    onChange={(e) => {
+                      const pid = e.target.value ? Number(e.target.value) : '';
+                      setOverridePid(pid);
+                      const found = (prodOptions?.items ?? []).find((p) => p.id === pid);
+                      if (found) setOverridePrice(found.retail_price);
+                    }}
+                  >
+                    <option value="">— Chọn mã hàng —</option>
+                    {(prodOptions?.items ?? []).map((p) => (
+                      <option key={p.id} value={p.id}>{p.sku} — {p.name}</option>
+                    ))}
+                  </Select>
+                </div>
+                <div className="md:col-span-3">
+                  <label className="font-semibold block mb-1">Giá riêng (VND)</label>
+                  <Input type="number" value={overridePrice} onChange={(e) => setOverridePrice(toIntVND(e.target.value))} className="tabular-nums font-bold" />
+                </div>
+                <div className="md:col-span-3">
+                  <Button
+                    variant="primary"
+                    className="w-full"
+                    disabled={!overridePid}
+                    onClick={async () => {
+                      await api.post(`/api/customers/${priceCustomer.id}/price-overrides`, {
+                        product_id: Number(overridePid),
+                        price: toIntVND(overridePrice),
+                      });
+                      setOverridePid('');
+                      setOverridePrice(0);
+                      qc.invalidateQueries({ queryKey: ['cust-modal-overrides', priceCustomer.id] });
+                      addToast({ type: 'success', title: 'Đã lưu giá riêng cho khách hàng' });
+                    }}
+                  >
+                    Lưu giá
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            <div className="border border-border rounded-lg overflow-hidden">
+              <table className="w-full text-left">
+                <thead className="bg-surface-muted border-b border-border text-ink-secondary">
+                  <tr>
+                    <th className="p-2.5">Sản phẩm</th>
+                    <th className="p-2.5 text-right">Giá lẻ</th>
+                    <th className="p-2.5 text-right">Giá riêng</th>
+                    <th className="p-2.5 text-right">Xóa</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {customerOverrides.length === 0 ? (
+                    <tr><td colSpan={4} className="p-5 text-center text-ink-secondary">Chưa có giá riêng cho sản phẩm nào.</td></tr>
+                  ) : (
+                    customerOverrides.map((ov) => (
+                      <tr key={String(ov.product_id)}>
+                        <td className="p-2.5 font-semibold">{String(ov.sku)} — {String(ov.product_name)}</td>
+                        <td className="p-2.5 text-right tabular-nums">{formatVND(Number(ov.retail_price))}</td>
+                        <td className="p-2.5 text-right tabular-nums font-bold text-primary">{formatVND(Number(ov.price))}</td>
+                        <td className="p-2.5 text-right">
+                          {canManagePricing && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={async () => {
+                                await api.delete(`/api/customers/${priceCustomer.id}/price-overrides/${ov.product_id}`);
+                                qc.invalidateQueries({ queryKey: ['cust-modal-overrides', priceCustomer.id] });
+                              }}
+                            >
+                              <Trash2 className="w-4 h-4 text-danger" />
+                            </Button>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );

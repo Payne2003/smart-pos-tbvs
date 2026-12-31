@@ -6,8 +6,10 @@ import {
   CheckCircle2,
   ClipboardCheck,
   History,
+  MapPin,
   PackageCheck,
   Plus,
+  Printer,
   ShoppingBag,
   Trash2,
   Upload,
@@ -15,13 +17,14 @@ import {
 import { api } from '@renderer/lib/api';
 import { useAppStore } from '@renderer/store/appStore';
 import { Badge, Button, Card, Input, Modal, Select, cn } from '@renderer/components/ui/Primitives';
+import { buildLocationLabelHtml } from '@renderer/lib/print-templates';
 import { formatDateTimeVN, formatVND } from '@shared/utils/vietnamese';
 
 export const InventoryPage: React.FC = () => {
   const qc = useQueryClient();
-  const { addToast, hasPermission, setActivePage } = useAppStore();
+  const { addToast, hasPermission, setActivePage, openPrintPreview } = useAppStore();
 
-  const [tab, setTab] = useState<'balances' | 'movements' | 'transfers' | 'counts' | 'reorder'>('balances');
+  const [tab, setTab] = useState<'balances' | 'movements' | 'transfers' | 'counts' | 'reorder' | 'locations'>('balances');
   const [warehouseId, setWarehouseId] = useState('');
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState('all');
@@ -33,12 +36,28 @@ export const InventoryPage: React.FC = () => {
   const [trProdId, setTrProdId] = useState(1);
   const [trQty, setTrQty] = useState(1);
 
-  // Stock count / Write-off modal
+  // Receive Transfer with Discrepancy modal
+  const [receivingTransfer, setReceivingTransfer] = useState<Record<string, unknown> | null>(null);
+  const [recvTransferLines, setRecvTransferLines] = useState<
+    Array<{ transferItemId: number; sku: string; name: string; qtySent: number; qtyReceived: number; note: string }>
+  >([]);
+  const [recvDiscrepancyNote, setRecvDiscrepancyNote] = useState('');
+
+  // Multi-item Stock Count modal (with recount column)
   const [countOpen, setCountOpen] = useState(false);
   const [cntWh, setCntWh] = useState(1);
-  const [cntProdId, setCntProdId] = useState(1);
-  const [cntQty, setCntQty] = useState(0);
   const [cntReason, setCntReason] = useState('');
+  const [cntItems, setCntItems] = useState<
+    Array<{ productId: number; bucket: 'sellable' | 'display' | 'defective' | 'inspection'; countedQty: number; recountQty: string; reason: string }>
+  >([{ productId: 1, bucket: 'sellable', countedQty: 0, recountQty: '', reason: '' }]);
+
+  // Warehouse Rack/Shelf/Bin locations state
+  const [locWhId, setLocWhId] = useState(1);
+  const [locZone, setLocZone] = useState('SR');
+  const [locAisle, setLocAisle] = useState('A01');
+  const [locRack, setLocRack] = useState('K01');
+  const [locBin, setLocBin] = useState('O01');
+  const [locDesc, setLocDesc] = useState('');
 
   const [writeoffOpen, setWriteoffOpen] = useState(false);
   const [woWh, setWoWh] = useState(1);
@@ -90,6 +109,11 @@ export const InventoryPage: React.FC = () => {
     queryFn: () => api.get<Array<Record<string, unknown>>>(`/api/inventory/reorder-suggestions${warehouseId ? `?warehouseId=${warehouseId}` : ''}`),
     enabled: tab === 'reorder',
   });
+  const { data: locations = [] } = useQuery({
+    queryKey: ['warehouse-locations', locWhId],
+    queryFn: () => api.get<Array<Record<string, unknown>>>(`/api/warehouses/${locWhId}/locations`),
+    enabled: tab === 'locations',
+  });
 
   const refreshAll = () => {
     qc.invalidateQueries({ queryKey: ['inv-balances'] });
@@ -116,7 +140,16 @@ export const InventoryPage: React.FC = () => {
             </Button>
           )}
           {hasPermission('inventory.adjust') && (
-            <Button variant="outline" size="sm" onClick={() => setCountOpen(true)}>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                const firstPid = simpleProds?.items[0]?.id || 1;
+                setCntItems([{ productId: firstPid, bucket: 'sellable', countedQty: 0, recountQty: '', reason: '' }]);
+                setCntReason('');
+                setCountOpen(true);
+              }}
+            >
               <ClipboardCheck className="w-4 h-4" /> Tạo phiếu kiểm kho
             </Button>
           )}
@@ -136,6 +169,7 @@ export const InventoryPage: React.FC = () => {
           { id: 'transfers', label: 'Chuyển kho (Gửi / Nhận)', icon: ArrowLeftRight },
           { id: 'counts', label: 'Kiểm kê & Hủy vỡ', icon: ClipboardCheck },
           { id: 'reorder', label: 'Đề xuất cần nhập', icon: ShoppingBag },
+          { id: 'locations', label: 'Vị trí kệ & In tem', icon: MapPin },
         ].map((t) => (
           <button
             key={t.id}
@@ -299,16 +333,23 @@ export const InventoryPage: React.FC = () => {
                       <Button
                         size="sm"
                         variant="success"
-                        onClick={async () => {
+                        onClick={() => {
                           const tItems = (t.items as Array<Record<string, unknown>>) || [];
-                          await api.post(`/api/inventory/transfers/${t.id}/receive`, {
-                            items: tItems.map((i) => ({ transferItemId: Number(i.id), qtyReceived: Number(i.qty_sent) })),
-                          });
-                          refreshAll();
-                          addToast({ type: 'success', title: `Đã xác nhận nhận hàng phiếu ${String(t.code)}` });
+                          setReceivingTransfer(t);
+                          setRecvDiscrepancyNote('');
+                          setRecvTransferLines(
+                            tItems.map((i) => ({
+                              transferItemId: Number(i.id),
+                              sku: String(i.sku),
+                              name: String(i.product_name),
+                              qtySent: Number(i.qty_sent),
+                              qtyReceived: Number(i.qty_sent),
+                              note: '',
+                            }))
+                          );
                         }}
                       >
-                        <CheckCircle2 className="w-4 h-4" /> Xác nhận nhận đủ
+                        <CheckCircle2 className="w-4 h-4" /> Kiểm nhận hàng
                       </Button>
                     )}
                   </td>
@@ -328,27 +369,42 @@ export const InventoryPage: React.FC = () => {
                 <div className="py-6 text-center text-ink-secondary">Chưa có phiếu kiểm kho nào.</div>
               ) : (
                 counts.map((sc) => (
-                  <div key={String(sc.id)} className="py-3 flex items-center justify-between gap-2">
-                    <div>
-                      <div className="font-bold">{String(sc.code)} — {String(sc.warehouse_name)}</div>
-                      <div className="text-ink-secondary">{formatDateTimeVN(String(sc.created_at))} • {String(sc.notes || '')}</div>
+                  <div key={String(sc.id)} className="py-3 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="font-bold">{String(sc.code)} — {String(sc.warehouse_name)}</div>
+                        <div className="text-ink-secondary">{formatDateTimeVN(String(sc.created_at))} • {String(sc.notes || '')}</div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Badge tone={sc.status === 'approved' ? 'success' : 'warning'}>{String(sc.status)}</Badge>
+                        {sc.status !== 'approved' && hasPermission('inventory.approve_adjust') && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            onClick={async () => {
+                              await api.post(`/api/inventory/counts/${sc.id}/approve`);
+                              refreshAll();
+                              addToast({ type: 'success', title: `Đã duyệt cân bằng tồn kho phiếu ${String(sc.code)}` });
+                            }}
+                          >
+                            Duyệt cân bằng
+                          </Button>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <Badge tone={sc.status === 'approved' ? 'success' : 'warning'}>{String(sc.status)}</Badge>
-                      {sc.status !== 'approved' && hasPermission('inventory.approve_adjust') && (
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          onClick={async () => {
-                            await api.post(`/api/inventory/counts/${sc.id}/approve`);
-                            refreshAll();
-                            addToast({ type: 'success', title: `Đã duyệt cân bằng tồn kho phiếu ${String(sc.code)}` });
-                          }}
-                        >
-                          Duyệt cân bằng
-                        </Button>
-                      )}
-                    </div>
+                    {((sc.items as Array<Record<string, unknown>>) || []).length > 0 && (
+                      <div className="pl-2 border-l-2 border-border space-y-0.5 text-[11px] text-ink-secondary">
+                        {((sc.items as Array<Record<string, unknown>>) || []).map((it) => (
+                          <div key={String(it.id)}>
+                            <span className="font-mono font-semibold text-ink">{String(it.sku)}</span> — Sổ: {String(it.system_qty)} | Đếm 1: {String(it.counted_qty)}
+                            {it.recount_qty !== null && it.recount_qty !== undefined && ` | Đếm lại: ${String(it.recount_qty)}`} | Lệch:{' '}
+                            <strong className={Number(it.diff_qty) !== 0 ? 'text-danger' : 'text-success'}>
+                              {Number(it.diff_qty) > 0 ? `+${it.diff_qty}` : String(it.diff_qty)}
+                            </strong>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ))
               )}
@@ -413,6 +469,161 @@ export const InventoryPage: React.FC = () => {
         </Card>
       )}
 
+      {tab === 'locations' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
+          <Card className="lg:col-span-4 p-4 space-y-3 h-fit">
+            <div className="text-sm font-bold text-ink">Khai báo vị trí Kệ / Dãy / Ô kho</div>
+            <div>
+              <label className="font-semibold block mb-1">Kho hàng</label>
+              <Select value={locWhId} onChange={(e) => setLocWhId(Number(e.target.value))}>
+                {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+              </Select>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="font-semibold block mb-1">Khu vực (Zone)</label>
+                <Input value={locZone} onChange={(e) => setLocZone(e.target.value.toUpperCase())} placeholder="SR / KH" />
+              </div>
+              <div>
+                <label className="font-semibold block mb-1">Dãy (Aisle)</label>
+                <Input value={locAisle} onChange={(e) => setLocAisle(e.target.value.toUpperCase())} placeholder="A01" />
+              </div>
+              <div>
+                <label className="font-semibold block mb-1">Kệ (Rack)</label>
+                <Input value={locRack} onChange={(e) => setLocRack(e.target.value.toUpperCase())} placeholder="K01" />
+              </div>
+              <div>
+                <label className="font-semibold block mb-1">Ô (Bin)</label>
+                <Input value={locBin} onChange={(e) => setLocBin(e.target.value.toUpperCase())} placeholder="O01" />
+              </div>
+            </div>
+            <div className="p-2.5 rounded-lg bg-primary-50 border border-primary/20 flex items-center justify-between">
+              <span className="text-ink-secondary">Mã vị trí tạo tự động:</span>
+              <span className="font-mono font-bold text-primary text-sm">{`${locZone}-${locAisle}-${locRack}-${locBin}`}</span>
+            </div>
+            <div>
+              <label className="font-semibold block mb-1">Mô tả vị trí</label>
+              <Input value={locDesc} onChange={(e) => setLocDesc(e.target.value)} placeholder="VD: Khu bồn cầu 1 khối tầng 1" />
+            </div>
+            {hasPermission('inventory.manage') && (
+              <Button
+                variant="primary"
+                className="w-full"
+                onClick={async () => {
+                  try {
+                    const code = `${locZone}-${locAisle}-${locRack}-${locBin}`.toUpperCase();
+                    await api.post(`/api/warehouses/${locWhId}/locations`, {
+                      zone: locZone,
+                      aisle: locAisle,
+                      rack: locRack,
+                      bin: locBin,
+                      location_code: code,
+                      description: locDesc,
+                    });
+                    setLocDesc('');
+                    qc.invalidateQueries({ queryKey: ['warehouse-locations', locWhId] });
+                    addToast({ type: 'success', title: `Đã thêm vị trí ${code}` });
+                  } catch (err) {
+                    addToast({ type: 'error', title: 'Không thể thêm vị trí', message: err instanceof Error ? err.message : String(err) });
+                  }
+                }}
+              >
+                <Plus className="w-4 h-4" /> Thêm vị trí kệ
+              </Button>
+            )}
+          </Card>
+
+          <Card className="lg:col-span-8 overflow-hidden">
+            <div className="p-3.5 border-b border-border flex items-center justify-between">
+              <div className="font-bold text-sm text-ink">
+                Danh sách vị trí ({locations.length}) — {warehouses.find((w) => w.id === locWhId)?.name || ''}
+              </div>
+              {locations.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => {
+                    const whName = warehouses.find((w) => w.id === locWhId)?.name || 'Kho';
+                    const html = buildLocationLabelHtml(
+                      locations.map((l) => ({
+                        location_code: String(l.location_code),
+                        warehouse_name: whName,
+                        zone: String(l.zone),
+                        aisle: String(l.aisle),
+                        rack: String(l.rack),
+                        bin: String(l.bin),
+                        description: String(l.description || ''),
+                      }))
+                    );
+                    openPrintPreview({
+                      title: `In tem vị trí kệ (${locations.length} ô)`,
+                      html,
+                      pageSize: 'label',
+                      defaultPdfName: `Tem-Vi-Tri-Kho-${locWhId}.pdf`,
+                    });
+                  }}
+                >
+                  <Printer className="w-4 h-4" /> In tất cả tem vị trí
+                </Button>
+              )}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="bg-surface-muted border-b border-border text-ink-secondary">
+                  <tr>
+                    <th className="p-3">Mã vị trí</th>
+                    <th className="p-3">Khu / Dãy / Kệ / Ô</th>
+                    <th className="p-3">Mô tả</th>
+                    <th className="p-3 text-right">In tem</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {locations.length === 0 ? (
+                    <tr><td colSpan={4} className="p-8 text-center text-ink-secondary">Chưa khai báo vị trí kệ cho kho này.</td></tr>
+                  ) : (
+                    locations.map((l) => (
+                      <tr key={String(l.id)} className="hover:bg-surface-muted/50">
+                        <td className="p-3 font-mono font-bold text-primary">{String(l.location_code)}</td>
+                        <td className="p-3">{String(l.zone)} / {String(l.aisle)} / {String(l.rack)} / {String(l.bin)}</td>
+                        <td className="p-3 text-ink-secondary">{String(l.description || '—')}</td>
+                        <td className="p-3 text-right">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              const whName = warehouses.find((w) => w.id === locWhId)?.name || 'Kho';
+                              const html = buildLocationLabelHtml([
+                                {
+                                  location_code: String(l.location_code),
+                                  warehouse_name: whName,
+                                  zone: String(l.zone),
+                                  aisle: String(l.aisle),
+                                  rack: String(l.rack),
+                                  bin: String(l.bin),
+                                  description: String(l.description || ''),
+                                },
+                              ]);
+                              openPrintPreview({
+                                title: `In tem vị trí ${String(l.location_code)}`,
+                                html,
+                                pageSize: 'label',
+                                defaultPdfName: `Tem-${String(l.location_code)}.pdf`,
+                              });
+                            }}
+                          >
+                            <Printer className="w-3.5 h-3.5" /> In tem
+                          </Button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+        </div>
+      )}
+
       {/* TRANSFER MODAL */}
       <Modal open={transferOpen} onClose={() => setTransferOpen(false)} title="Lập phiếu chuyển kho nội bộ (Bước 1: Xuất gửi)" size="sm">
         <div className="space-y-3 text-xs">
@@ -460,43 +671,249 @@ export const InventoryPage: React.FC = () => {
         </div>
       </Modal>
 
-      {/* STOCK COUNT MODAL */}
-      <Modal open={countOpen} onClose={() => setCountOpen(false)} title="Tạo phiếu kiểm kê tồn kho" size="sm">
-        <div className="space-y-3 text-xs">
-          <div>
-            <label className="font-semibold block mb-1">Kho kiểm kê</label>
-            <Select value={cntWh} onChange={(e) => setCntWh(Number(e.target.value))}>
-              {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
-            </Select>
+      {/* RECEIVE TRANSFER WITH DISCREPANCY MODAL */}
+      <Modal
+        open={Boolean(receivingTransfer)}
+        onClose={() => setReceivingTransfer(null)}
+        title={`Kiểm nhận phiếu chuyển kho — ${String(receivingTransfer?.code || '')}`}
+        subtitle="Nhập số lượng thực nhận từng mã; nếu chênh lệch do nứt vỡ hoặc thiếu, phiếu sẽ tự đánh dấu chênh lệch."
+        size="lg"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="border border-border rounded-lg overflow-hidden">
+            <table className="w-full text-left">
+              <thead className="bg-surface-muted border-b border-border text-ink-secondary">
+                <tr>
+                  <th className="p-2.5">Sản phẩm</th>
+                  <th className="p-2.5 text-center">SL xuất gửi</th>
+                  <th className="p-2.5 text-center">SL thực nhận</th>
+                  <th className="p-2.5 text-center">Chênh lệch</th>
+                  <th className="p-2.5">Ghi chú dòng hàng</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {recvTransferLines.map((l, idx) => {
+                  const diff = l.qtyReceived - l.qtySent;
+                  return (
+                    <tr key={l.transferItemId} className={cn(diff !== 0 && 'bg-warning-soft/40')}>
+                      <td className="p-2.5 font-semibold">{l.sku} — {l.name}</td>
+                      <td className="p-2.5 text-center tabular-nums font-bold">{l.qtySent}</td>
+                      <td className="p-2.5 text-center">
+                        <Input
+                          type="number"
+                          min={0}
+                          value={l.qtyReceived}
+                          onChange={(e) => {
+                            const next = [...recvTransferLines];
+                            next[idx] = { ...next[idx], qtyReceived: Math.max(0, Number(e.target.value) || 0) };
+                            setRecvTransferLines(next);
+                          }}
+                          className="w-20 h-8 text-center mx-auto font-bold"
+                        />
+                      </td>
+                      <td className={cn('p-2.5 text-center tabular-nums font-bold', diff !== 0 ? 'text-danger' : 'text-success')}>
+                        {diff > 0 ? `+${diff}` : diff}
+                      </td>
+                      <td className="p-2.5">
+                        <Input
+                          value={l.note}
+                          onChange={(e) => {
+                            const next = [...recvTransferLines];
+                            next[idx] = { ...next[idx], note: e.target.value };
+                            setRecvTransferLines(next);
+                          }}
+                          placeholder="VD: Vỡ 1 nắp sứ khi vận chuyển"
+                          className="h-8"
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
           <div>
-            <label className="font-semibold block mb-1">Sản phẩm</label>
-            <Select value={cntProdId} onChange={(e) => setCntProdId(Number(e.target.value))}>
-              {(simpleProds?.items ?? []).map((p) => <option key={p.id} value={p.id}>{p.sku} — {p.name}</option>)}
-            </Select>
+            <label className="font-semibold block mb-1">Ghi chú tổng thể / biên bản chênh lệch (nếu có)</label>
+            <Input value={recvDiscrepancyNote} onChange={(e) => setRecvDiscrepancyNote(e.target.value)} placeholder="Ghi nhận nguyên nhân chênh lệch vận chuyển..." />
           </div>
-          <div>
-            <label className="font-semibold block mb-1">Số lượng đếm thực tế (hàng đạt chuẩn)</label>
-            <Input type="number" min={0} value={cntQty} onChange={(e) => setCntQty(Math.max(0, Number(e.target.value) || 0))} />
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setReceivingTransfer(null)}>Hủy</Button>
+            <Button
+              variant="success"
+              onClick={async () => {
+                if (!receivingTransfer) return;
+                const res = await api.post<{ status: string }>(`/api/inventory/transfers/${receivingTransfer.id}/receive`, {
+                  discrepancyNote: recvDiscrepancyNote,
+                  items: recvTransferLines.map((l) => ({
+                    transferItemId: l.transferItemId,
+                    qtyReceived: l.qtyReceived,
+                    note: l.note,
+                  })),
+                });
+                setReceivingTransfer(null);
+                refreshAll();
+                addToast({
+                  type: res.status === 'discrepancy' ? 'warning' : 'success',
+                  title: res.status === 'discrepancy' ? 'Đã nhận hàng & ghi nhận chênh lệch vận chuyển' : 'Đã xác nhận nhận đủ hàng chuyển kho',
+                });
+              }}
+            >
+              Xác nhận hoàn tất kiểm nhận
+            </Button>
           </div>
-          <div>
-            <label className="font-semibold block mb-1">Ghi chú / Lý do chênh lệch</label>
-            <Input value={cntReason} onChange={(e) => setCntReason(e.target.value)} placeholder="Kiểm kê định kỳ cuối tháng" />
+        </div>
+      </Modal>
+
+      {/* MULTI-ITEM STOCK COUNT MODAL (WITH RECOUNT) */}
+      <Modal open={countOpen} onClose={() => setCountOpen(false)} title="Tạo phiếu kiểm kê tồn kho (Đa sản phẩm & Đếm lại)" size="xl">
+        <div className="space-y-4 text-xs">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="font-semibold block mb-1">Kho kiểm kê</label>
+              <Select value={cntWh} onChange={(e) => setCntWh(Number(e.target.value))}>
+                {warehouses.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+              </Select>
+            </div>
+            <div>
+              <label className="font-semibold block mb-1">Ghi chú đợt kiểm kê</label>
+              <Input value={cntReason} onChange={(e) => setCntReason(e.target.value)} placeholder="Kiểm kê định kỳ cuối tháng / theo kệ..." />
+            </div>
           </div>
+
+          <div className="flex items-center justify-between">
+            <span className="font-bold text-ink">Danh sách mặt hàng kiểm đếm ({cntItems.length})</span>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                const firstPid = simpleProds?.items[0]?.id || 1;
+                setCntItems((prev) => [...prev, { productId: firstPid, bucket: 'sellable', countedQty: 0, recountQty: '', reason: '' }]);
+              }}
+            >
+              <Plus className="w-3.5 h-3.5" /> Thêm mã hàng kiểm đếm
+            </Button>
+          </div>
+
+          <div className="border border-border rounded-lg overflow-hidden max-h-72 overflow-y-auto">
+            <table className="w-full text-left">
+              <thead className="bg-surface-muted border-b border-border text-ink-secondary sticky top-0">
+                <tr>
+                  <th className="p-2">Sản phẩm</th>
+                  <th className="p-2 w-32">Phân khu</th>
+                  <th className="p-2 w-24 text-center">Đếm lần 1</th>
+                  <th className="p-2 w-24 text-center">Đếm lại (nếu lệch)</th>
+                  <th className="p-2">Lý do</th>
+                  <th className="p-2 w-10"></th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {cntItems.map((row, idx) => (
+                  <tr key={idx}>
+                    <td className="p-2">
+                      <Select
+                        value={row.productId}
+                        onChange={(e) => {
+                          const next = [...cntItems];
+                          next[idx] = { ...next[idx], productId: Number(e.target.value) };
+                          setCntItems(next);
+                        }}
+                        className="h-8 text-xs"
+                      >
+                        {(simpleProds?.items ?? []).map((p) => <option key={p.id} value={p.id}>{p.sku} — {p.name}</option>)}
+                      </Select>
+                    </td>
+                    <td className="p-2">
+                      <Select
+                        value={row.bucket}
+                        onChange={(e) => {
+                          const next = [...cntItems];
+                          next[idx] = { ...next[idx], bucket: e.target.value as typeof row.bucket };
+                          setCntItems(next);
+                        }}
+                        className="h-8 text-xs"
+                      >
+                        <option value="sellable">Đạt chuẩn</option>
+                        <option value="display">Trưng bày</option>
+                        <option value="defective">Hàng lỗi</option>
+                        <option value="inspection">Chờ KT</option>
+                      </Select>
+                    </td>
+                    <td className="p-2">
+                      <Input
+                        type="number"
+                        min={0}
+                        value={row.countedQty}
+                        onChange={(e) => {
+                          const next = [...cntItems];
+                          next[idx] = { ...next[idx], countedQty: Math.max(0, Number(e.target.value) || 0) };
+                          setCntItems(next);
+                        }}
+                        className="h-8 text-center font-bold"
+                      />
+                    </td>
+                    <td className="p-2">
+                      <Input
+                        type="number"
+                        min={0}
+                        value={row.recountQty}
+                        onChange={(e) => {
+                          const next = [...cntItems];
+                          next[idx] = { ...next[idx], recountQty: e.target.value };
+                          setCntItems(next);
+                        }}
+                        placeholder="Trống"
+                        className="h-8 text-center border-amber-300"
+                      />
+                    </td>
+                    <td className="p-2">
+                      <Input
+                        value={row.reason}
+                        onChange={(e) => {
+                          const next = [...cntItems];
+                          next[idx] = { ...next[idx], reason: e.target.value };
+                          setCntItems(next);
+                        }}
+                        placeholder="Ghi chú chênh lệch"
+                        className="h-8"
+                      />
+                    </td>
+                    <td className="p-2 text-right">
+                      {cntItems.length > 1 && (
+                        <button
+                          onClick={() => setCntItems((prev) => prev.filter((_, i) => i !== idx))}
+                          className="text-danger hover:opacity-80"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" onClick={() => setCountOpen(false)}>Hủy</Button>
             <Button
               variant="primary"
+              disabled={cntItems.length === 0}
               onClick={async () => {
                 await api.post('/api/inventory/counts', {
                   warehouseId: cntWh,
                   notes: cntReason,
-                  items: [{ productId: cntProdId, bucket: 'sellable', countedQty: cntQty, reason: cntReason }],
+                  items: cntItems.map((it) => ({
+                    productId: it.productId,
+                    bucket: it.bucket,
+                    countedQty: it.countedQty,
+                    recountQty: it.recountQty.trim() !== '' ? Math.max(0, Number(it.recountQty) || 0) : undefined,
+                    reason: it.reason || cntReason,
+                  })),
                 });
                 setCountOpen(false);
                 setTab('counts');
                 refreshAll();
-                addToast({ type: 'success', title: 'Đã lập phiếu kiểm kho chờ duyệt cân bằng' });
+                addToast({ type: 'success', title: `Đã lập phiếu kiểm kho (${cntItems.length} mã) chờ duyệt cân bằng` });
               }}
             >
               Lập phiếu kiểm kê

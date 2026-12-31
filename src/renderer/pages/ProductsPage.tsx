@@ -1,7 +1,17 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  flexRender,
+  getCoreRowModel,
+  getSortedRowModel,
+  useReactTable,
+  type ColumnDef,
+  type SortingState,
+} from '@tanstack/react-table';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import * as XLSX from 'xlsx';
 import {
+  ArrowUpDown,
   Barcode,
   Copy,
   Download,
@@ -110,8 +120,13 @@ export const ProductsPage: React.FC = () => {
   const [categoryId, setCategoryId] = useState('');
   const [brandId, setBrandId] = useState('');
   const [stockFilter, setStockFilter] = useState('all');
+  const [specFlushCenter, setSpecFlushCenter] = useState('');
+  const [specMountType, setSpecMountType] = useState('');
+  const [specHotCold, setSpecHotCold] = useState('');
   const [page, setPage] = useState(1);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [sorting, setSorting] = useState<SortingState>([]);
+  const tableScrollRef = useRef<HTMLDivElement>(null);
 
   // Create/Edit modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -133,10 +148,13 @@ export const ProductsPage: React.FC = () => {
   } | null>(null);
   const [importWhId, setImportWhId] = useState(1);
 
-  const params = new URLSearchParams({ page: String(page), limit: '40', stockFilter });
+  const params = new URLSearchParams({ page: String(page), limit: '100', stockFilter });
   if (search.trim()) params.set('search', search.trim());
   if (categoryId) params.set('categoryId', categoryId);
   if (brandId) params.set('brandId', brandId);
+  if (specFlushCenter) params.set('specFlushCenter', specFlushCenter);
+  if (specMountType) params.set('specMountType', specMountType);
+  if (specHotCold) params.set('specHotCold', specHotCold);
 
   const { data: prodRes, isLoading } = useQuery({
     queryKey: ['products-page', params.toString()],
@@ -333,6 +351,164 @@ export const ProductsPage: React.FC = () => {
   const toggleOne = (id: number) =>
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
 
+  const columns = useMemo<ColumnDef<ProductRow>[]>(() => {
+    const cols: ColumnDef<ProductRow>[] = [
+      {
+        id: 'select',
+        enableSorting: false,
+        header: () => <input type="checkbox" checked={allChecked} onChange={toggleAll} />,
+        cell: ({ row }) => (
+          <input
+            type="checkbox"
+            checked={selectedIds.includes(row.original.id)}
+            onChange={() => toggleOne(row.original.id)}
+          />
+        ),
+      },
+      {
+        accessorKey: 'name',
+        header: 'Sản phẩm / Thông số',
+        cell: ({ row }) => {
+          const p = row.original;
+          const img = resolveMediaUrl(p.image_path);
+          return (
+            <div className="flex items-center gap-2.5">
+              <div className="w-10 h-10 rounded-lg bg-surface-muted border border-border flex items-center justify-center overflow-hidden shrink-0">
+                {img ? <img src={img} alt={p.name} className="w-full h-full object-cover" /> : <Package className="w-4 h-4 text-ink-secondary/60" />}
+              </div>
+              <div>
+                <div className="font-bold text-ink text-[13px]">{p.name}</div>
+                <div className="text-[11px] text-ink-secondary flex flex-wrap gap-1.5 mt-0.5">
+                  <span className="font-mono font-semibold text-primary">{p.sku}</span>
+                  {p.manufacturer_code && <span>• Mã hãng: {p.manufacturer_code}</span>}
+                  {p.color && <span>• {p.color}</span>}
+                  {p.dimensions && <span>• {p.dimensions}</span>}
+                  {p.product_type === 'combo_assembled' && <Badge tone="primary">Combo ghép</Badge>}
+                  {p.track_serial === 1 && <Badge tone="warning">Serial</Badge>}
+                </div>
+              </div>
+            </div>
+          );
+        },
+      },
+      {
+        accessorKey: 'category_name',
+        header: 'Danh mục & Hãng',
+        cell: ({ row }) => (
+          <div>
+            <div className="font-medium text-ink">{row.original.category_name || '—'}</div>
+            <div className="text-[11px] text-ink-secondary">{row.original.brand_name || '—'}</div>
+          </div>
+        ),
+      },
+    ];
+
+    if (canSeeCost) {
+      cols.push({
+        accessorKey: 'cost_price',
+        header: 'Giá vốn',
+        meta: { align: 'right' },
+        cell: ({ row }) => <span className="tabular-nums font-medium">{formatVND(row.original.cost_price ?? 0)}</span>,
+      });
+    }
+
+    cols.push(
+      {
+        accessorKey: 'retail_price',
+        header: 'Giá bán lẻ',
+        meta: { align: 'right' },
+        cell: ({ row }) => <span className="tabular-nums font-bold text-primary">{formatVND(row.original.retail_price)}</span>,
+      },
+      {
+        accessorKey: 'floor_price',
+        header: 'Giá sàn',
+        meta: { align: 'right' },
+        cell: ({ row }) => <span className="tabular-nums text-ink-secondary">{formatVND(row.original.floor_price)}</span>,
+      },
+      {
+        accessorKey: 'available_qty',
+        header: 'Khả dụng',
+        meta: { align: 'right' },
+        cell: ({ row }) => {
+          const p = row.original;
+          return (
+            <div className="tabular-nums">
+              <Badge tone={p.available_qty <= 0 ? 'danger' : p.available_qty <= p.min_stock ? 'warning' : 'success'}>
+                {p.available_qty} {p.unit}
+              </Badge>
+              {p.qty_reserved > 0 && <div className="text-[10px] text-ink-secondary mt-0.5">Giữ: {p.qty_reserved}</div>}
+            </div>
+          );
+        },
+      },
+      {
+        accessorKey: 'default_location_code',
+        header: 'Vị trí / BH',
+        cell: ({ row }) => (
+          <div>
+            <div className="font-mono text-[11px]">{row.original.default_location_code || '—'}</div>
+            <div className="text-[11px] text-ink-secondary">BH {row.original.warranty_months} tháng</div>
+          </div>
+        ),
+      },
+      {
+        id: 'actions',
+        enableSorting: false,
+        header: 'Thao tác',
+        meta: { align: 'right' },
+        cell: ({ row }) => {
+          const p = row.original;
+          return (
+            <div className="inline-flex gap-1">
+              {canManage && (
+                <>
+                  <Button size="sm" variant="ghost" onClick={() => void openEdit(p)} title="Chỉnh sửa">
+                    <Edit3 className="w-4 h-4" />
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    title="Sao chép sản phẩm"
+                    onClick={async () => {
+                      await api.post(`/api/products/${p.id}/duplicate`);
+                      qc.invalidateQueries({ queryKey: ['products-page'] });
+                      addToast({ type: 'success', title: `Đã sao chép sản phẩm ${p.sku}` });
+                    }}
+                  >
+                    <Copy className="w-4 h-4" />
+                  </Button>
+                </>
+              )}
+            </div>
+          );
+        },
+      }
+    );
+
+    return cols;
+  }, [allChecked, selectedIds, canSeeCost, canManage, items]);
+
+  const table = useReactTable({
+    data: items,
+    columns,
+    state: { sorting },
+    onSortingChange: setSorting,
+    getCoreRowModel: getCoreRowModel(),
+    getSortedRowModel: getSortedRowModel(),
+  });
+
+  const tableRows = table.getRowModel().rows;
+  const rowVirtualizer = useVirtualizer({
+    count: tableRows.length,
+    getScrollElement: () => tableScrollRef.current,
+    estimateSize: () => 64,
+    overscan: 10,
+  });
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const paddingTop = virtualRows.length > 0 ? virtualRows[0].start : 0;
+  const paddingBottom =
+    virtualRows.length > 0 ? rowVirtualizer.getTotalSize() - virtualRows[virtualRows.length - 1].end : 0;
+
   const formMetrics = calculatePricingMetrics(form.cost_price || form.purchase_price, form.retail_price);
 
   return (
@@ -376,145 +552,148 @@ export const ProductsPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Filters */}
-      <Card className="p-3.5 flex flex-wrap items-center gap-2.5">
-        <div className="relative flex-1 min-w-[240px]">
-          <Search className="w-4 h-4 text-ink-secondary absolute left-3 top-1/2 -translate-y-1/2" />
-          <Input
-            value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
-            }}
-            placeholder="Tìm theo mã SKU, mã vạch, mã hãng, tên không dấu..."
-            className="pl-9"
-          />
+      {/* Filters & Sanitary-Ware Tech Consultation Filters */}
+      <Card className="p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative flex-1 min-w-[240px]">
+            <Search className="w-4 h-4 text-ink-secondary absolute left-3 top-1/2 -translate-y-1/2" />
+            <Input
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Tìm theo mã SKU, mã vạch, mã hãng, tên không dấu..."
+              className="pl-9"
+            />
+          </div>
+          <Select value={categoryId} onChange={(e) => { setCategoryId(e.target.value); setPage(1); }} className="w-44">
+            <option value="">Tất cả danh mục</option>
+            {categories.map((c) => (
+              <option key={c.id} value={c.id}>{c.name}</option>
+            ))}
+          </Select>
+          <Select value={brandId} onChange={(e) => { setBrandId(e.target.value); setPage(1); }} className="w-40">
+            <option value="">Tất cả thương hiệu</option>
+            {brands.map((b) => (
+              <option key={b.id} value={b.id}>{b.name}</option>
+            ))}
+          </Select>
+          <Select value={stockFilter} onChange={(e) => { setStockFilter(e.target.value); setPage(1); }} className="w-40">
+            <option value="all">Tất cả trạng thái tồn</option>
+            <option value="in_stock">Còn hàng bán</option>
+            <option value="low_stock">Dưới định mức</option>
+            <option value="out_of_stock">Hết hàng</option>
+          </Select>
         </div>
-        <Select value={categoryId} onChange={(e) => setCategoryId(e.target.value)} className="w-44">
-          <option value="">Tất cả danh mục</option>
-          {categories.map((c) => (
-            <option key={c.id} value={c.id}>{c.name}</option>
-          ))}
-        </Select>
-        <Select value={brandId} onChange={(e) => setBrandId(e.target.value)} className="w-40">
-          <option value="">Tất cả thương hiệu</option>
-          {brands.map((b) => (
-            <option key={b.id} value={b.id}>{b.name}</option>
-          ))}
-        </Select>
-        <Select value={stockFilter} onChange={(e) => setStockFilter(e.target.value)} className="w-40">
-          <option value="all">Tất cả trạng thái tồn</option>
-          <option value="in_stock">Còn hàng bán</option>
-          <option value="low_stock">Dưới định mức</option>
-          <option value="out_of_stock">Hết hàng</option>
-        </Select>
+        <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-border/60 text-xs">
+          <span className="font-semibold text-ink-secondary">Lọc kỹ thuật TBVS:</span>
+          <Select value={specFlushCenter} onChange={(e) => { setSpecFlushCenter(e.target.value); setPage(1); }} className="w-40 h-8 text-xs">
+            <option value="">Tâm xả: Tất cả</option>
+            <option value="300">Tâm xả 300mm</option>
+            <option value="305">Tâm xả 305mm</option>
+            <option value="400">Tâm xả 400mm</option>
+          </Select>
+          <Select value={specMountType} onChange={(e) => { setSpecMountType(e.target.value); setPage(1); }} className="w-44 h-8 text-xs">
+            <option value="">Kiểu lắp chậu: Tất cả</option>
+            <option value="Đặt bàn">Đặt bàn</option>
+            <option value="Âm bàn">Âm bàn</option>
+            <option value="Bán âm">Bán âm bàn</option>
+            <option value="Treo tường">Treo tường</option>
+          </Select>
+          <Select value={specHotCold} onChange={(e) => { setSpecHotCold(e.target.value); setPage(1); }} className="w-44 h-8 text-xs">
+            <option value="">Sen vòi: Tất cả</option>
+            <option value="Nóng lạnh">Nóng lạnh</option>
+            <option value="Lạnh">Chỉ nước lạnh</option>
+            <option value="Âm tường">Sen âm tường</option>
+          </Select>
+          {(specFlushCenter || specMountType || specHotCold) && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setSpecFlushCenter('');
+                setSpecMountType('');
+                setSpecHotCold('');
+                setPage(1);
+              }}
+            >
+              Xóa lọc kỹ thuật
+            </Button>
+          )}
+        </div>
       </Card>
 
-      {/* Products Data Table */}
+      {/* Virtualized TanStack Table */}
       <Card className="overflow-hidden">
-        <div className="overflow-x-auto">
+        <div ref={tableScrollRef} className="overflow-auto max-h-[64vh]">
           <table className="w-full text-xs text-left">
-            <thead className="bg-surface-muted border-b border-border text-ink-secondary uppercase">
-              <tr>
-                <th className="p-3 w-9">
-                  <input type="checkbox" checked={allChecked} onChange={toggleAll} />
-                </th>
-                <th className="p-3">Sản phẩm / Thông số</th>
-                <th className="p-3">Danh mục & Hãng</th>
-                {canSeeCost && <th className="p-3 text-right">Giá vốn</th>}
-                <th className="p-3 text-right">Giá bán lẻ</th>
-                <th className="p-3 text-right">Giá sàn</th>
-                <th className="p-3 text-right">Khả dụng</th>
-                <th className="p-3">Vị trí / BH</th>
-                <th className="p-3 text-right">Thao tác</th>
-              </tr>
+            <thead className="bg-surface-muted border-b border-border text-ink-secondary uppercase sticky top-0 z-10">
+              {table.getHeaderGroups().map((hg) => (
+                <tr key={hg.id}>
+                  {hg.headers.map((header) => {
+                    const alignRight = (header.column.columnDef.meta as { align?: string } | undefined)?.align === 'right';
+                    const canSort = header.column.getCanSort();
+                    return (
+                      <th
+                        key={header.id}
+                        className={cn(
+                          'p-3 bg-surface-muted',
+                          header.id === 'select' && 'w-9',
+                          alignRight && 'text-right',
+                          canSort && 'cursor-pointer select-none hover:text-ink'
+                        )}
+                        onClick={canSort ? header.column.getToggleSortingHandler() : undefined}
+                      >
+                        <div className={cn('inline-flex items-center gap-1', alignRight && 'justify-end')}>
+                          {flexRender(header.column.columnDef.header, header.getContext())}
+                          {canSort && <ArrowUpDown className="w-3 h-3 opacity-60" />}
+                        </div>
+                      </th>
+                    );
+                  })}
+                </tr>
+              ))}
             </thead>
             <tbody className="divide-y divide-border">
               {isLoading ? (
-                <tr><td colSpan={9} className="p-8 text-center text-ink-secondary">Đang tải danh mục hàng hóa...</td></tr>
-              ) : items.length === 0 ? (
-                <tr><td colSpan={9} className="p-10 text-center text-ink-secondary">Chưa có sản phẩm nào. Nhấn "Thêm sản phẩm" hoặc "Nhập Excel" để bắt đầu.</td></tr>
+                <tr><td colSpan={columns.length} className="p-8 text-center text-ink-secondary">Đang tải danh mục hàng hóa...</td></tr>
+              ) : tableRows.length === 0 ? (
+                <tr><td colSpan={columns.length} className="p-10 text-center text-ink-secondary">Chưa có sản phẩm nào phù hợp bộ lọc.</td></tr>
               ) : (
-                items.map((p) => {
-                  const img = resolveMediaUrl(p.image_path);
-                  return (
-                    <tr key={p.id} className="hover:bg-surface-muted/60">
-                      <td className="p-3">
-                        <input type="checkbox" checked={selectedIds.includes(p.id)} onChange={() => toggleOne(p.id)} />
-                      </td>
-                      <td className="p-3">
-                        <div className="flex items-center gap-2.5">
-                          <div className="w-10 h-10 rounded-lg bg-surface-muted border border-border flex items-center justify-center overflow-hidden shrink-0">
-                            {img ? <img src={img} alt={p.name} className="w-full h-full object-cover" /> : <Package className="w-4 h-4 text-ink-secondary/60" />}
-                          </div>
-                          <div>
-                            <div className="font-bold text-ink text-[13px]">{p.name}</div>
-                            <div className="text-[11px] text-ink-secondary flex flex-wrap gap-1.5 mt-0.5">
-                              <span className="font-mono font-semibold text-primary">{p.sku}</span>
-                              {p.manufacturer_code && <span>• Mã hãng: {p.manufacturer_code}</span>}
-                              {p.color && <span>• {p.color}</span>}
-                              {p.dimensions && <span>• {p.dimensions}</span>}
-                              {p.product_type === 'combo_assembled' && <Badge tone="primary">Combo ghép</Badge>}
-                              {p.track_serial === 1 && <Badge tone="warning">Serial</Badge>}
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="p-3">
-                        <div className="font-medium text-ink">{p.category_name || '—'}</div>
-                        <div className="text-[11px] text-ink-secondary">{p.brand_name || '—'}</div>
-                      </td>
-                      {canSeeCost && (
-                        <td className="p-3 text-right tabular-nums font-medium">{formatVND(p.cost_price ?? 0)}</td>
-                      )}
-                      <td className="p-3 text-right tabular-nums font-bold text-primary">{formatVND(p.retail_price)}</td>
-                      <td className="p-3 text-right tabular-nums text-ink-secondary">{formatVND(p.floor_price)}</td>
-                      <td className="p-3 text-right tabular-nums">
-                        <Badge tone={p.available_qty <= 0 ? 'danger' : p.available_qty <= p.min_stock ? 'warning' : 'success'}>
-                          {p.available_qty} {p.unit}
-                        </Badge>
-                        {p.qty_reserved > 0 && <div className="text-[10px] text-ink-secondary mt-0.5">Giữ: {p.qty_reserved}</div>}
-                      </td>
-                      <td className="p-3">
-                        <div className="font-mono text-[11px]">{p.default_location_code || '—'}</div>
-                        <div className="text-[11px] text-ink-secondary">BH {p.warranty_months} tháng</div>
-                      </td>
-                      <td className="p-3 text-right">
-                        <div className="inline-flex gap-1">
-                          {canManage && (
-                            <>
-                              <Button size="sm" variant="ghost" onClick={() => void openEdit(p)} title="Chỉnh sửa">
-                                <Edit3 className="w-4 h-4" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                title="Sao chép sản phẩm"
-                                onClick={async () => {
-                                  await api.post(`/api/products/${p.id}/duplicate`);
-                                  qc.invalidateQueries({ queryKey: ['products-page'] });
-                                  addToast({ type: 'success', title: `Đã sao chép sản phẩm ${p.sku}` });
-                                }}
-                              >
-                                <Copy className="w-4 h-4" />
-                              </Button>
-                            </>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
+                <>
+                  {paddingTop > 0 && (
+                    <tr><td style={{ height: `${paddingTop}px` }} colSpan={columns.length} /></tr>
+                  )}
+                  {virtualRows.map((vr) => {
+                    const row = tableRows[vr.index];
+                    return (
+                      <tr key={row.id} className="hover:bg-surface-muted/60">
+                        {row.getVisibleCells().map((cell) => {
+                          const alignRight = (cell.column.columnDef.meta as { align?: string } | undefined)?.align === 'right';
+                          return (
+                            <td key={cell.id} className={cn('p-3', alignRight && 'text-right')}>
+                              {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  })}
+                  {paddingBottom > 0 && (
+                    <tr><td style={{ height: `${paddingBottom}px` }} colSpan={columns.length} /></tr>
+                  )}
+                </>
               )}
             </tbody>
           </table>
         </div>
         <div className="px-4 py-2.5 border-t border-border flex items-center justify-between text-xs text-ink-secondary">
-          <span>Hiển thị {items.length} / {total} sản phẩm</span>
+          <span>Hiển thị {items.length} / {total} sản phẩm (cuộn ảo TanStack Virtual + sắp xếp cột)</span>
           <div className="flex gap-2">
             <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>Trang trước</Button>
             <span className="px-2 py-1.5 font-semibold text-ink">Trang {page}</span>
-            <Button size="sm" variant="outline" disabled={items.length < 40} onClick={() => setPage((p) => p + 1)}>Trang sau</Button>
+            <Button size="sm" variant="outline" disabled={items.length < 100} onClick={() => setPage((p) => p + 1)}>Trang sau</Button>
           </div>
         </div>
       </Card>

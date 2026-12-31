@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRightCircle, Building, FileText, Plus, Printer, Trash2 } from 'lucide-react';
+import { ArrowRightCircle, Building, CopyPlus, FileText, Plus, Printer, Trash2 } from 'lucide-react';
 import { api } from '@renderer/lib/api';
 import { useAppStore } from '@renderer/store/appStore';
 import { Badge, Button, Card, Input, Modal, Select, cn } from '@renderer/components/ui/Primitives';
@@ -25,8 +25,10 @@ export const ProjectsPage: React.FC = () => {
   const [pPriceListId, setPPriceListId] = useState('');
   const [pEstInstall, setPEstInstall] = useState(0);
 
-  // New quotation modal (grouped by room!)
+  // New quotation modal (grouped by room, supports v2/v3 revisions!)
   const [quoteOpen, setQuoteOpen] = useState(false);
+  const [qParentId, setQParentId] = useState<number | null>(null);
+  const [qParentLabel, setQParentLabel] = useState('');
   const [qCustomerId, setQCustomerId] = useState('');
   const [qProjectId, setQProjectId] = useState('');
   const [qInstallFee, setQInstallFee] = useState(1000000);
@@ -102,6 +104,8 @@ export const ProjectsPage: React.FC = () => {
                 variant="outline"
                 size="sm"
                 onClick={() => {
+                  setQParentId(null);
+                  setQParentLabel('');
                   setQItems(
                     products[0]
                       ? [{ roomName: 'Phòng tắm tầng 1', productId: products[0].id, qty: 1, unitPrice: products[0].retail_price }]
@@ -202,8 +206,35 @@ export const ProjectsPage: React.FC = () => {
                   </td>
                   <td className="p-3 text-right space-x-1.5">
                     <Button size="sm" variant="outline" onClick={() => handlePrintQuotation(q)}>
-                      <Printer className="w-3.5 h-3.5" /> In / Xuất PDF A4
+                      <Printer className="w-3.5 h-3.5" /> In / PDF
                     </Button>
+                    {canManage && q.status !== 'converted' && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        title="Tạo phiên bản sửa đổi mới (giữ lịch sử bản cũ)"
+                        onClick={() => {
+                          setQParentId(Number(q.id));
+                          setQParentLabel(`${String(q.code)} → v${Number(q.version || 1) + 1}`);
+                          setQCustomerId(q.customer_id ? String(q.customer_id) : '');
+                          setQProjectId(q.project_id ? String(q.project_id) : '');
+                          setQShippingFee(Number(q.shipping_fee || 0));
+                          setQInstallFee(Number(q.install_fee || 0));
+                          setQDepositTerms(String(q.deposit_terms || ''));
+                          setQItems(
+                            ((q.items as Array<Record<string, unknown>>) || []).map((i) => ({
+                              roomName: String(i.room_name || 'Chung'),
+                              productId: Number(i.product_id),
+                              qty: Number(i.quantity),
+                              unitPrice: Number(i.unit_price),
+                            }))
+                          );
+                          setQuoteOpen(true);
+                        }}
+                      >
+                        <CopyPlus className="w-3.5 h-3.5" /> Bản sửa v{Number(q.version || 1) + 1}
+                      </Button>
+                    )}
                     {q.status !== 'converted' && hasPermission('orders.manage') && (
                       <Button
                         size="sm"
@@ -292,7 +323,12 @@ export const ProjectsPage: React.FC = () => {
       </Modal>
 
       {/* CREATE ROOM-BY-ROOM QUOTATION MODAL */}
-      <Modal open={quoteOpen} onClose={() => setQuoteOpen(false)} title="Lập báo giá chi tiết theo phòng (Chưa giữ tồn kho)" size="xl">
+      <Modal
+        open={quoteOpen}
+        onClose={() => setQuoteOpen(false)}
+        title={qParentId ? `Tạo phiên bản sửa báo giá (${qParentLabel})` : 'Lập báo giá chi tiết theo phòng (Chưa giữ tồn kho)'}
+        size="xl"
+      >
         <div className="space-y-4 text-xs">
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
             <div>
@@ -402,6 +438,7 @@ export const ProjectsPage: React.FC = () => {
               disabled={qItems.length === 0}
               onClick={async () => {
                 await api.post('/api/quotations', {
+                  parentQuotationId: qParentId,
                   customerId: qCustomerId ? Number(qCustomerId) : null,
                   projectId: qProjectId ? Number(qProjectId) : null,
                   shippingFee: qShippingFee,
@@ -410,6 +447,8 @@ export const ProjectsPage: React.FC = () => {
                   items: qItems,
                 });
                 setQuoteOpen(false);
+                setQParentId(null);
+                setQParentLabel('');
                 setTab('quotations');
                 qc.invalidateQueries({ queryKey: ['quotations-page'] });
                 addToast({ type: 'success', title: 'Đã lập báo giá A4/PDF thành công' });

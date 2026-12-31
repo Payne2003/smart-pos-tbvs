@@ -19,7 +19,7 @@
     "rebuild:node": "npm rebuild better-sqlite3",
     "rebuild:electron": "electron-builder install-app-deps",
     "start:electron": "npm run build:renderer && npm run build:backend && electron .",
-    "dist:win": "npm run build && electron-builder --win nsis --x64",
+    "dist:win": "npm run build && node -e \"require('fs').rmSync('node_modules/better-sqlite3/build',{recursive:true,force:true})\" && electron-builder --win nsis --x64",
     "dist:dir": "npm run build && electron-builder --win dir --x64"
   },
   "dependencies": {

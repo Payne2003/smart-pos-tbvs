@@ -412,28 +412,75 @@ function registerIpcHandlers(): void {
         message: 'Chưa chọn máy in hóa đơn nối ngăn kéo tiền (RJ11). Vui lòng cấu hình máy in nhiệt trong Cài đặt.',
       };
     }
-    // Attempt ESC/POS kick pulse via Windows Raw Printer Spooler PowerShell helper safely
+    // Send genuine raw ESC/POS cash drawer kick pulse (27,112,0,25,250) via Win32 winspool.drv P/Invoke
     return new Promise((resolve) => {
       const safePrinter = printerName.replace(/'/g, "''");
       const psScript = `
-        $ErrorActionPreference = 'Stop'
-        $p = Get-Printer -Name '${safePrinter}' -ErrorAction SilentlyContinue
-        if (-not $p) { Write-Output 'PRINTER_NOT_FOUND'; exit 0 }
-        Write-Output 'PRINTER_READY'
-      `;
-      execFile('powershell.exe', ['-NoProfile', '-Command', psScript], { timeout: 5000 }, (err, stdout) => {
+$ErrorActionPreference = 'Stop'
+$p = Get-Printer -Name '${safePrinter}' -ErrorAction SilentlyContinue
+if (-not $p) { Write-Output 'PRINTER_NOT_FOUND'; exit 0 }
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class SmartPosRawPrinter {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Ansi)]
+  public class DOCINFOA {
+    [MarshalAs(UnmanagedType.LPStr)] public string pDocName;
+    [MarshalAs(UnmanagedType.LPStr)] public string pOutputFile;
+    [MarshalAs(UnmanagedType.LPStr)] public string pDataType;
+  }
+  [DllImport("winspool.drv", EntryPoint="OpenPrinterA", SetLastError=true, CharSet=CharSet.Ansi)]
+  public static extern bool OpenPrinter(string szPrinter, out IntPtr hPrinter, IntPtr pd);
+  [DllImport("winspool.drv", SetLastError=true)]
+  public static extern bool ClosePrinter(IntPtr hPrinter);
+  [DllImport("winspool.drv", EntryPoint="StartDocPrinterA", SetLastError=true, CharSet=CharSet.Ansi)]
+  public static extern bool StartDocPrinter(IntPtr hPrinter, int level, [In] DOCINFOA di);
+  [DllImport("winspool.drv", SetLastError=true)]
+  public static extern bool EndDocPrinter(IntPtr hPrinter);
+  [DllImport("winspool.drv", SetLastError=true)]
+  public static extern bool StartPagePrinter(IntPtr hPrinter);
+  [DllImport("winspool.drv", SetLastError=true)]
+  public static extern bool EndPagePrinter(IntPtr hPrinter);
+  [DllImport("winspool.drv", SetLastError=true)]
+  public static extern bool WritePrinter(IntPtr hPrinter, byte[] pBytes, int dwCount, out int dwWritten);
+  public static bool SendKick(string printerName) {
+    IntPtr hPrinter;
+    if (!OpenPrinter(printerName, out hPrinter, IntPtr.Zero)) return false;
+    try {
+      var di = new DOCINFOA { pDocName = "SMART POS Drawer Kick", pDataType = "RAW" };
+      if (!StartDocPrinter(hPrinter, 1, di)) return false;
+      try {
+        StartPagePrinter(hPrinter);
+        byte[] kick = new byte[] { 0x1B, 0x70, 0x00, 0x19, 0xFA };
+        int written;
+        bool ok = WritePrinter(hPrinter, kick, kick.Length, out written);
+        EndPagePrinter(hPrinter);
+        return ok && written == kick.Length;
+      } finally { EndDocPrinter(hPrinter); }
+    } finally { ClosePrinter(hPrinter); }
+  }
+}
+"@
+$sent = [SmartPosRawPrinter]::SendKick('${safePrinter}')
+if ($sent) { Write-Output 'DRAWER_KICKED' } else { Write-Output 'DRAWER_FAILED' }
+`;
+      execFile('powershell.exe', ['-NoProfile', '-Command', psScript], { timeout: 7000 }, (err, stdout) => {
         if (err) {
-          resolve({ ok: false, message: 'Không thể giao tiếp Windows Print Spooler cho ngăn kéo tiền.' });
+          resolve({ ok: false, message: 'Không thể gửi lệnh ESC/POS qua Windows Print Spooler.' });
           return;
         }
         if (stdout.includes('PRINTER_NOT_FOUND')) {
           resolve({ ok: false, message: `Không tìm thấy máy in "${printerName}" trên máy Windows.` });
           return;
         }
-        resolve({
-          ok: true,
-          message: `Đã gửi lệnh kiểm tra kích xung mở két tới máy in "${printerName}" (ESC/POS 27,112,0,25,250).`,
-        });
+        if (stdout.includes('DRAWER_KICKED')) {
+          resolve({
+            ok: true,
+            message: `Đã gửi xung mở ngăn kéo ESC/POS (1B 70 00 19 FA) tới máy in "${printerName}" thành công.`,
+          });
+          return;
+        }
+        resolve({ ok: false, message: `Máy in "${printerName}" từ chối lệnh RAW ESC/POS hoặc đang offline.` });
       });
     });
   });

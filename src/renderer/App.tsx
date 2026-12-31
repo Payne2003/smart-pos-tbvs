@@ -5,6 +5,7 @@ import type { StoreSettings, SystemHealth } from '@shared/types';
 import { api, initApiConfig } from '@renderer/lib/api';
 import { useAppStore } from '@renderer/store/appStore';
 import { AppShell } from '@renderer/components/layout/AppShell';
+import { ScreenLockOverlay } from '@renderer/components/layout/ScreenLockOverlay';
 import {
   BrandLogo,
   PaymentSuccessOverlay,
@@ -113,8 +114,28 @@ const PageRouter: React.FC = () => {
 };
 
 const Bootstrapper: React.FC = () => {
-  const { booted, setBooted, health, setHealth, user, setSettings } = useAppStore();
+  const { booted, setBooted, health, setHealth, user, settings, setSettings, screenLocked, setScreenLocked } =
+    useAppStore();
   const [bootError, setBootError] = useState<string | null>(null);
+
+  // Idle auto-lock screen watcher (Mindmap 11: "Tự khóa màn hình")
+  useEffect(() => {
+    if (!user) return;
+    const mins = Number(settings?.idle_lock_minutes ?? 15);
+    if (mins <= 0) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const reset = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => setScreenLocked(true), mins * 60 * 1000);
+    };
+    const events = ['mousemove', 'mousedown', 'keydown', 'touchstart'] as const;
+    events.forEach((ev) => window.addEventListener(ev, reset, { passive: true }));
+    reset();
+    return () => {
+      clearTimeout(timer);
+      events.forEach((ev) => window.removeEventListener(ev, reset));
+    };
+  }, [user, settings?.idle_lock_minutes, setScreenLocked]);
 
   const boot = async () => {
     setBootError(null);
@@ -187,6 +208,7 @@ const Bootstrapper: React.FC = () => {
       <AppShell>
         <PageRouter />
       </AppShell>
+      <ScreenLockOverlay locked={screenLocked} onUnlocked={() => setScreenLocked(false)} />
       <ToastContainer />
       <PaymentSuccessOverlay />
       <PrintPreviewModal />

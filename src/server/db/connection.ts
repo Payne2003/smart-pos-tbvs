@@ -39,6 +39,7 @@ export const DEFAULT_SETTINGS: StoreSettings = {
   setup_completed: false,
   profile_mode: 'production',
   auto_launch_windows: true,
+  idle_lock_minutes: 15,
 };
 
 export interface DatabaseContext {

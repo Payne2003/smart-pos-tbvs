@@ -2,7 +2,7 @@
 
 **Ngày kiểm thử**: 31/12/2026  
 **Môi trường kiểm thử**: Windows 11 x64 (`os=10.0.22621`), Node.js v22.23.5, Electron 35.7.5, SQLite `better-sqlite3` v11.8.1 (WAL mode)  
-**Bản đóng gói kiểm chứng**: `release/SmartPOS-Setup.exe` (93.788.412 bytes ≈ 89,44 MB)
+**Bản đóng gói kiểm chứng**: `release/SmartPOS-Setup.exe` (93.824.707 bytes ≈ 89,48 MB — bản Enterprise v1.1)
 
 ---
 
@@ -15,8 +15,9 @@
 | Electron & Fastify Backend Bundle | `npm run build:backend` | **PASS** (`dist-electron/main.cjs`, `preload.cjs`, `dist-server/server.cjs`) |
 | Suite 1: Core Business & Mindmap 02 | `tests/core-business.test.ts` (6 tests) | **6/6 PASS** |
 | Suite 2: Extended Section 21 Scenarios | `tests/extended-scenarios.test.ts` (6 tests) | **6/6 PASS** |
-| Packaged Binary API & Native ABI Test | `release/win-unpacked/SMART POS.exe` (`ELECTRON_RUN_AS_NODE=1`) | **PASS** (`DB_INTEGRITY=True`, `LOGIN_OK`, `52 permissions`, `DASHBOARD_OK`) |
-| Packaged Desktop GUI Full Launch | `release/win-unpacked/SMART POS.exe` | **PASS** (`ALIVE=True`, tự khởi chạy `utilityProcess` ẩn, tạo đủ 7 thư mục & `smartpos.db` trong **1.055 ms**) |
+| Suite 3: Direct Core Service & P0/P1 Unit Tests | `tests/services-unit.test.ts` (7 tests — phủ trực tiếp `inventory.service.ts`, `pricing.service.ts`, `sales.service.ts`, `backup.ts`, `scheduler.ts`, `paths.ts` và toàn bộ API nâng cấp) | **7/7 PASS (Tổng 19/19 PASS)** |
+| Packaged Binary API & Native ABI Test | `release/win-unpacked/SMART POS.exe` (`ELECTRON_RUN_AS_NODE=1`) | **PASS** (`HEALTH_OK=true`, `INTEGRITY=true`, `UNLOCK_OK=true`, `52 permissions`, Electron 35 ABI `133` chuẩn) |
+| Packaged Desktop GUI Full Launch | `release/win-unpacked/SMART POS.exe` | **PASS** (`ALIVE=True`, tự khởi chạy `utilityProcess` ẩn, tạo đủ 7 thư mục & `smartpos.db` trong **1.942 ms** — mục tiêu `< 5.000 ms`) |
 
 ---
 
@@ -71,12 +72,12 @@ Theo yêu cầu minh bạch tại Mục 21 & 22:
    - Máy in hóa đơn nhiệt vật lý **K80 / K58** (USB / LAN).
    - Máy in tem mã vạch chuyên dụng (Xprinter / Godex) và máy in A4 vật lý.
    - Máy quét mã vạch USB 2D vật lý (đã kiểm thử logic nhận chuỗi + phím Enter ở chế độ HID).
-   - Ngăn kéo đựng tiền kết nối cổng RJ11 qua máy in nhiệt (hiện hỗ trợ kiểm tra Windows Print Spooler; một số dòng máy in nhiệt cần cấu hình thêm mã kích két ESC/POS trong Windows Printer Driver Properties → Device Settings → Cash Drawer).
+   - Ngăn kéo đựng tiền kết nối cổng RJ11 qua máy in nhiệt (đã nâng cấp gửi xung raw byte ESC/POS `0x1B 0x70 0x00 0x19 0xFA` trực tiếp qua Win32 `winspool.drv` `OpenPrinter`/`WritePrinter` trong `src/electron/main.ts`; cần nghiệm thu bấm thử thực tế với máy in nhiệt và két tiền RJ11 vật lý tại quầy).
    - Màn hình phụ khách hàng thứ 2 cắm vật lý (đã xây dựng hoàn chỉnh cửa sổ thứ hai tự dò `screen.getAllDisplays()` và chế độ xem thử trên 1 màn hình).
    - Đo thực tế **60 FPS** và thời gian khởi động trên cấu hình máy POS yếu vật lý (Intel Celeron, RAM 4GB) — benchmark ở mục 3 được đo trên máy phát triển Windows 11 hiện tại.
 2. **Chữ ký số Windows (Code Signing Certificate)**:
    - `SmartPOS-Setup.exe` hiện chưa ký bằng chứng chỉ EV/OV thương mại (`signAndEditExecutable: false`), nên Windows SmartScreen có thể hiển thị thông báo "Unknown publisher" ở lần chạy đầu (nhấn *More info → Run anyway*). Để loại bỏ cảnh báo này khi phát hành thương mại, chỉ cần gắn chứng chỉ Code Signing trong `electron-builder.yml`.
 3. **Hóa đơn điện tử (HĐĐT)**:
    - Hệ thống đã tách biệt hoàn toàn **Phiếu bán hàng nội bộ** và trạng thái/mã tra cứu **Hóa đơn điện tử**, sẵn sàng tích hợp API của nhà cung cấp HĐĐT cụ thể (VNPT / Viettel / MISA / Bkav) sau khi chủ doanh nghiệp và kế toán chốt đối tác theo đúng khuyến nghị ở nhánh 09 của sơ đồ `.mm`.
-4. **Cảnh báo quá hạn sao lưu / tự động sao lưu hằng ngày**:
-   - Hiện hỗ trợ tự động sao lưu khi chốt ca, cảnh báo quá hạn 48 giờ trên thanh trạng thái và sao lưu 1 chạm sang ổ D/USB; lịch tự chạy nền theo giờ cố định trong ngày khi máy bật liên tục có thể bổ sung thêm trong bản v1.1.
+4. **Sao lưu tự động hằng ngày (Đã hoàn thiện ở v1.1)**:
+   - Đã bổ sung `src/server/db/scheduler.ts` (`startDailyBackupScheduler`) chạy nền tự kiểm tra mỗi 30 phút và tự tạo bản sao lưu `auto_daily` bằng SQLite Online Backup API khi quá 24 giờ chưa có bản sao lưu hợp lệ (đã kiểm thử tự động trong `tests/services-unit.test.ts`).
