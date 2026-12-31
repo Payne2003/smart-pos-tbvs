@@ -12,26 +12,27 @@ import {
   PrintPreviewModal,
   ToastContainer,
 } from '@renderer/components/ui/Primitives';
-import { SetupWizardPage } from '@renderer/pages/SetupWizardPage';
-import { LoginPage } from '@renderer/pages/LoginPage';
-import { DashboardPage } from '@renderer/pages/DashboardPage';
-import { PosPage } from '@renderer/pages/PosPage';
-import { ProductsPage } from '@renderer/pages/ProductsPage';
-import { PricingPage } from '@renderer/pages/PricingPage';
-import { InventoryPage } from '@renderer/pages/InventoryPage';
-import { PurchasingPage } from '@renderer/pages/PurchasingPage';
-import { OrdersInvoicesPage } from '@renderer/pages/OrdersInvoicesPage';
-import { CustomersPage, SuppliersPage } from '@renderer/pages/CustomersSuppliersPage';
-import { DebtPage } from '@renderer/pages/DebtPage';
-import { CashbookPage } from '@renderer/pages/CashbookPage';
-import { ProjectsPage } from '@renderer/pages/ProjectsPage';
-import { DeliveriesPage } from '@renderer/pages/DeliveriesPage';
-import { InstallationsPage } from '@renderer/pages/InstallationsPage';
-import { WarrantiesPage } from '@renderer/pages/WarrantiesPage';
-import { StaffPage } from '@renderer/pages/StaffPage';
-import { ReportsPage } from '@renderer/pages/ReportsPage';
-import { AuditLogsPage } from '@renderer/pages/AuditLogsPage';
-import { SettingsPage } from '@renderer/pages/SettingsPage';
+const SetupWizardPage = React.lazy(() => import('@renderer/pages/SetupWizardPage').then(m => ({ default: m.SetupWizardPage })));
+const LoginPage = React.lazy(() => import('@renderer/pages/LoginPage').then(m => ({ default: m.LoginPage })));
+const DashboardPage = React.lazy(() => import('@renderer/pages/DashboardPage').then(m => ({ default: m.DashboardPage })));
+const PosPage = React.lazy(() => import('@renderer/pages/PosPage').then(m => ({ default: m.PosPage })));
+const ProductsPage = React.lazy(() => import('@renderer/pages/ProductsPage').then(m => ({ default: m.ProductsPage })));
+const PricingPage = React.lazy(() => import('@renderer/pages/PricingPage').then(m => ({ default: m.PricingPage })));
+const InventoryPage = React.lazy(() => import('@renderer/pages/InventoryPage').then(m => ({ default: m.InventoryPage })));
+const PurchasingPage = React.lazy(() => import('@renderer/pages/PurchasingPage').then(m => ({ default: m.PurchasingPage })));
+const OrdersInvoicesPage = React.lazy(() => import('@renderer/pages/OrdersInvoicesPage').then(m => ({ default: m.OrdersInvoicesPage })));
+const CustomersPage = React.lazy(() => import('@renderer/pages/CustomersSuppliersPage').then(m => ({ default: m.CustomersPage })));
+const SuppliersPage = React.lazy(() => import('@renderer/pages/CustomersSuppliersPage').then(m => ({ default: m.SuppliersPage })));
+const DebtPage = React.lazy(() => import('@renderer/pages/DebtPage').then(m => ({ default: m.DebtPage })));
+const CashbookPage = React.lazy(() => import('@renderer/pages/CashbookPage').then(m => ({ default: m.CashbookPage })));
+const ProjectsPage = React.lazy(() => import('@renderer/pages/ProjectsPage').then(m => ({ default: m.ProjectsPage })));
+const DeliveriesPage = React.lazy(() => import('@renderer/pages/DeliveriesPage').then(m => ({ default: m.DeliveriesPage })));
+const InstallationsPage = React.lazy(() => import('@renderer/pages/InstallationsPage').then(m => ({ default: m.InstallationsPage })));
+const WarrantiesPage = React.lazy(() => import('@renderer/pages/WarrantiesPage').then(m => ({ default: m.WarrantiesPage })));
+const StaffPage = React.lazy(() => import('@renderer/pages/StaffPage').then(m => ({ default: m.StaffPage })));
+const ReportsPage = React.lazy(() => import('@renderer/pages/ReportsPage').then(m => ({ default: m.ReportsPage })));
+const AuditLogsPage = React.lazy(() => import('@renderer/pages/AuditLogsPage').then(m => ({ default: m.AuditLogsPage })));
+const SettingsPage = React.lazy(() => import('@renderer/pages/SettingsPage').then(m => ({ default: m.SettingsPage })));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -94,13 +95,14 @@ const PageRouter: React.FC = () => {
   };
 
   if (activePage === 'pos') {
-    return <div className="h-full w-full">{renderPage()}</div>;
+    return <div data-page={activePage} className="h-full w-full">{renderPage()}</div>;
   }
 
   return (
     <AnimatePresence mode="wait">
       <motion.div
         key={activePage}
+        data-page={activePage}
         initial={{ opacity: 0, y: 6 }}
         animate={{ opacity: 1, y: 0 }}
         exit={{ opacity: 0 }}
@@ -206,7 +208,9 @@ const Bootstrapper: React.FC = () => {
   return (
     <>
       <AppShell>
-        <PageRouter />
+        <React.Suspense fallback={<div role="status" className="p-5">Đang tải...</div>}>
+          <PageRouter />
+        </React.Suspense>
       </AppShell>
       <ScreenLockOverlay locked={screenLocked} onUnlocked={() => setScreenLocked(false)} />
       <ToastContainer />
@@ -218,6 +222,8 @@ const Bootstrapper: React.FC = () => {
 
 export const App: React.FC = () => (
   <QueryClientProvider client={queryClient}>
-    <Bootstrapper />
+    <React.Suspense fallback={<div role="status" className="p-5">Đang tải...</div>}>
+      <Bootstrapper />
+    </React.Suspense>
   </QueryClientProvider>
 );

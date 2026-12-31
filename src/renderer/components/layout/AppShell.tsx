@@ -1,3 +1,4 @@
+declare const __APP_VERSION__: string;
 import React, { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
 import {
@@ -399,6 +400,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                 return (
                   <button
                     key={item.id}
+                    data-nav={item.id}
+                    aria-current={active ? 'page' : undefined}
                     onClick={() => setActivePage(item.id)}
                     title={sidebarCollapsed ? `${item.order}. ${item.label}` : undefined}
                     className={cn(
@@ -416,7 +419,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             </nav>
             {!sidebarCollapsed && (
               <div className="p-3 border-t border-border text-[11px] text-ink-secondary flex items-center justify-between">
-                <span>SMART POS v1.0</span>
+                <span>SMART POS v{__APP_VERSION__}</span>
                 <Badge tone="success">Offline</Badge>
               </div>
             )}

@@ -339,6 +339,100 @@ describe('Direct Unit Tests — sales.service.ts & P0/P1 Upgrade APIs', () => {
     delete process.env.SMARTPOS_DATA_DIR;
   });
 
+  describe('Return integrity', () => {
+    function sell(qty = 1, cashAmount = qty * 4_000_000) {
+      const productId = Number(ctx.db.prepare(
+        "INSERT INTO products (sku, name, name_unsigned, product_type, retail_price) VALUES ('RET', 'Test', 'test', 'standard', 4000000)"
+      ).run().lastInsertRowid);
+      const customerId = Number(ctx.db.prepare(
+        "INSERT INTO customers (code, name, name_unsigned, phone, customer_group) VALUES ('RET', 'Test', 'test', '0900000001', 'retail')"
+      ).run().lastInsertRowid);
+      mutateStock(ctx.db, { productId, warehouseId: whId, bucket: 'sellable', qtyDelta: 10, voucherType: 'init', voucherCode: 'INIT' });
+      const { order } = createOrderOrInvoice(ctx, {
+        docType: 'pos_invoice', warehouseId: whId, customerId, cashAmount,
+        items: [{ productId, qty, unitPrice: 4_000_000 }],
+      }, ownerUser);
+      const { id } = ctx.db.prepare('SELECT id FROM sales_order_items WHERE order_id = ?').get(order.id) as { id: number };
+      const item = { orderItemId: id, quantity: 1, condition: 'sellable' } as const;
+      const request = {
+        originalOrderId: Number(order.id), returnType: 'return' as const,
+        refundMethod: 'reduce_debt' as const, reason: 'Test', items: [item],
+      };
+      const snapshot = () => [
+        'sales_orders', 'sales_order_items', 'returns', 'return_items', 'payments',
+        'cashbook_entries', 'customers', 'debt_ledger',
+        'inventory_balances', 'inventory_movements', 'audit_logs',
+      ].map(table => ctx.db.prepare('SELECT * FROM ' + table).all());
+      return { request, item, snapshot, productId };
+    }
+
+    it('rejects cumulative excess across conditions after a partial return', () => {
+      const { request, item, snapshot } = sell(2);
+      processReturnOrder(ctx, request, ownerUser);
+      const before = snapshot();
+      expect(() => processReturnOrder(ctx, {
+        ...request, items: [item, { ...item, condition: 'defective' }],
+      }, ownerUser)).toThrow(/tối đa/);
+      expect(snapshot()).toEqual(before);
+    });
+
+    it('accepts split conditions within the delivered quantity without cash approval for pure debt', () => {
+      const { request, item, productId } = sell(2, 0);
+      const result = processReturnOrder(ctx, {
+        ...request, items: [item, { ...item, condition: 'defective' }],
+      }, { ...ownerUser, permissions: [] });
+      expect(result).toMatchObject({ refund_amount: 0, debt_reduced_amount: 8_000_000 });
+      expect(ensureBalanceRow(ctx.db, productId, whId)).toMatchObject({ qty_sellable: 9, qty_defective: 1 });
+    });
+
+    it.each(['cash', 'bank_qr'] as const)('blocks unauthorized direct refunds via %s', (refundMethod) => {
+      const { request, snapshot } = sell();
+      const before = snapshot();
+      expect(() => processReturnOrder(ctx, { ...request, refundMethod }, {
+        ...ownerUser, permissions: ['returns.manage'],
+      })).toThrow(expect.objectContaining({ statusCode: 403, code: 'REFUND_APPROVAL_REQUIRED' }));
+      expect(snapshot()).toEqual(before);
+    });
+
+    it.each([4_000_000, 1_000_000])('requires approval for the cash remainder of %i', (paid) => {
+      const { request, snapshot } = sell(1, paid);
+      const staff = { ...ownerUser, permissions: ['returns.manage' as const] };
+      const before = snapshot();
+      expect(() => processReturnOrder(ctx, request, staff)).toThrow(/quản lý/);
+      expect(() => processReturnOrder(ctx, {
+        ...request, managerApproval: { username: 'owner', secret: 'bad' },
+      }, staff)).toThrow();
+      expect(snapshot()).toEqual(before);
+      const result = processReturnOrder(ctx, {
+        ...request, managerApproval: { username: 'owner', secret: '8888' },
+      }, staff);
+      expect(result).toMatchObject({ approved_by: ownerUser.id, refund_amount: paid, debt_reduced_amount: 4_000_000 - paid });
+      expect(ctx.db.prepare("SELECT amount FROM cashbook_entries WHERE direction = 'out'").all()).toEqual([{ amount: paid }]);
+    });
+
+    it.each(['missing product', 'link failure'])('rolls back both sides of an exchange on %s', async (failure) => {
+      const { request, snapshot, productId } = sell();
+      if (failure === 'link failure') {
+        ctx.db.exec(`
+          CREATE TEMP TRIGGER fail_exchange_link BEFORE UPDATE OF exchange_order_id ON returns
+          BEGIN SELECT RAISE(ABORT, 'forced link failure'); END;
+        `);
+      }
+      const replacement = failure === 'missing product' ? 999999 : productId;
+      const before = snapshot();
+      const res = await app.inject({
+        method: 'POST', url: '/api/returns/exchange', headers: headers(token),
+        payload: {
+          originalOrderId: request.originalOrderId, returnItems: request.items, reason: 'Test',
+          newItems: [{ productId: replacement, qty: 1, unitPrice: 5_000_000 }], cashPaidDiff: 1_000_000,
+        },
+      });
+      expect(res.statusCode).toBe(400);
+      expect(res.body).toContain(failure === 'missing product' ? '999999' : 'forced link failure');
+      expect(snapshot()).toEqual(before);
+    });
+  });
+
   it('directly exercises createOrderOrInvoice, deliverOrderBatch, collectCustomerDebt, processReturnOrder, voidOrder, recordPaymentAndCashbook & appendCustomerDebtLedger', () => {
     const pid = Number(
       ctx.db

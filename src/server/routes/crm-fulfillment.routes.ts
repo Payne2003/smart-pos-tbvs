@@ -661,54 +661,57 @@ export function registerCrmFulfillmentRoutes(app: FastifyInstance, ctx: AppConte
       })
       .parse(req.body);
 
-    const orig = ctx.db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(body.originalOrderId) as Record<string, unknown> | undefined;
-    if (!orig) throw new Error('Không tìm thấy hóa đơn gốc.');
+    // Both services use nested SQLite savepoints. Commit only after linking both documents.
+    return ctx.db.transaction(() => {
+      const orig = ctx.db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(body.originalOrderId) as Record<string, unknown> | undefined;
+      if (!orig) throw new Error('Không tìm thấy hóa đơn gốc.');
 
-    const retRecord = processReturnOrder(
-      ctx,
-      {
-        originalOrderId: body.originalOrderId,
-        returnType: 'exchange',
-        refundMethod: 'exchange_offset',
-        items: body.returnItems,
-        reason: body.reason,
-      },
-      req.authUser!
-    );
+      const retRecord = processReturnOrder(
+        ctx,
+        {
+          originalOrderId: body.originalOrderId,
+          returnType: 'exchange',
+          refundMethod: 'exchange_offset',
+          items: body.returnItems,
+          reason: body.reason,
+        },
+        req.authUser!
+      );
 
-    const returnCredit = Number(retRecord.total_return_value || 0);
-    const newTotal = body.newItems.reduce((s, i) => s + toIntVND(i.unitPrice) * i.qty, 0);
-    const netDiff = newTotal - returnCredit;
+      const returnCredit = Number(retRecord.total_return_value || 0);
+      const newTotal = body.newItems.reduce((s, i) => s + toIntVND(i.unitPrice) * i.qty, 0);
+      const netDiff = newTotal - returnCredit;
 
-    const exchangeSale = createOrderOrInvoice(
-      ctx,
-      {
-        docType: 'pos_invoice',
-        customerId: orig.customer_id ? Number(orig.customer_id) : null,
-        projectId: orig.project_id ? Number(orig.project_id) : null,
-        warehouseId: Number(orig.warehouse_id),
-        items: body.newItems,
-        orderDiscountType: 'amount',
-        orderDiscountValue: Math.min(newTotal, returnCredit),
-        cashAmount: netDiff > 0 ? Math.max(0, toIntVND(body.cashPaidDiff)) : 0,
-        bankAmount: netDiff > 0 ? Math.max(0, toIntVND(body.bankPaidDiff)) : 0,
-        bankConfirmed: body.bankConfirmed,
-        notes: `Đơn đổi hàng từ phiếu trả ${retRecord.code} (cấn trừ ${returnCredit}đ)`,
-      },
-      req.authUser!
-    );
+      const exchangeSale = createOrderOrInvoice(
+        ctx,
+        {
+          docType: 'pos_invoice',
+          customerId: orig.customer_id ? Number(orig.customer_id) : null,
+          projectId: orig.project_id ? Number(orig.project_id) : null,
+          warehouseId: Number(orig.warehouse_id),
+          items: body.newItems,
+          orderDiscountType: 'amount',
+          orderDiscountValue: Math.min(newTotal, returnCredit),
+          cashAmount: netDiff > 0 ? Math.max(0, toIntVND(body.cashPaidDiff)) : 0,
+          bankAmount: netDiff > 0 ? Math.max(0, toIntVND(body.bankPaidDiff)) : 0,
+          bankConfirmed: body.bankConfirmed,
+          notes: `Đơn đổi hàng từ phiếu trả ${retRecord.code} (cấn trừ ${returnCredit}đ)`,
+        },
+        req.authUser!
+      );
 
-    ctx.db
-      .prepare('UPDATE returns SET exchange_order_id = ? WHERE id = ?')
-      .run(Number(exchangeSale.order.id), Number(retRecord.id));
+      ctx.db
+        .prepare('UPDATE returns SET exchange_order_id = ? WHERE id = ?')
+        .run(Number(exchangeSale.order.id), Number(retRecord.id));
 
-    return {
-      returnRecord: retRecord,
-      exchangeOrder: exchangeSale.order,
-      returnCredit,
-      newTotal,
-      netDifference: netDiff,
-    };
+      return {
+        returnRecord: retRecord,
+        exchangeOrder: exchangeSale.order,
+        returnCredit,
+        newTotal,
+        netDifference: netDiff,
+      };
+    })();
   });
 
   // ==========================================================

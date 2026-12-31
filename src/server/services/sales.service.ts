@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { PERMISSIONS } from '@shared/constants/permissions';
 import type { AuthUser } from '@shared/types';
+import { calculateReturnSettlement, type RefundMethod } from '@shared/utils/returns';
 import { toIntVND } from '@shared/utils/vietnamese';
 import { generateCode, getAllSettings } from '../db/connection';
 import type { AppContext } from '../context';
@@ -1241,7 +1242,7 @@ export function collectCustomerDebt(
 export interface ReturnOrderInput {
   originalOrderId: number;
   returnType: 'return' | 'exchange';
-  refundMethod: 'cash' | 'bank_qr' | 'reduce_debt' | 'exchange_offset';
+  refundMethod: RefundMethod;
   items: Array<{
     orderItemId: number;
     quantity: number;
@@ -1250,6 +1251,22 @@ export interface ReturnOrderInput {
   }>;
   reason: string;
   managerApproval?: { username: string; secret: string };
+}
+
+function requireRefundApproval(
+  ctx: AppContext,
+  user: AuthUser,
+  approval: ReturnOrderInput['managerApproval']
+): number {
+  const permission = PERMISSIONS.RETURNS_APPROVE_REFUND;
+  if (user.permissions.includes(permission)) return user.id;
+
+  const check = approval && ctx.verifyManagerApproval(approval.username, approval.secret, permission);
+  if (check?.ok && check.approver) return check.approver.id;
+  throw Object.assign(
+    new Error(check?.error || 'Hoàn tiền trả hàng cần quyền duyệt hoàn tiền hoặc xác nhận của quản lý.'),
+    { statusCode: 403, code: 'REFUND_APPROVAL_REQUIRED' }
+  );
 }
 
 /**
@@ -1265,38 +1282,13 @@ export function processReturnOrder(
   user: AuthUser
 ): Record<string, unknown> {
   const db = ctx.db;
-  const order = db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(input.originalOrderId) as
-    | Record<string, unknown>
-    | undefined;
-  if (!order) throw new Error('Không tìm thấy hóa đơn gốc.');
-  if (order.status === 'cancelled') throw new Error('Hóa đơn gốc đã bị hủy.');
-
-  let approvedBy: number | null = null;
-  if (input.refundMethod === 'cash' || input.refundMethod === 'bank_qr') {
-    if (user.permissions.includes(PERMISSIONS.RETURNS_APPROVE_REFUND)) {
-      approvedBy = user.id;
-    } else if (input.managerApproval) {
-      const check = ctx.verifyManagerApproval(
-        input.managerApproval.username,
-        input.managerApproval.secret,
-        PERMISSIONS.RETURNS_APPROVE_REFUND
-      );
-      if (!check.ok || !check.approver) {
-        throw new Error(check.error || 'Quản lý chưa duyệt hoàn tiền trả hàng.');
-      }
-      approvedBy = check.approver.id;
-    } else {
-      const err = new Error('Hoàn tiền trả hàng cần quyền duyệt hoàn tiền hoặc xác nhận của quản lý.') as Error & {
-        statusCode?: number;
-        code?: string;
-      };
-      err.statusCode = 403;
-      err.code = 'REFUND_APPROVAL_REQUIRED';
-      throw err;
-    }
-  }
-
   const tx = db.transaction(() => {
+    const order = db.prepare('SELECT * FROM sales_orders WHERE id = ?').get(input.originalOrderId) as
+      | Record<string, unknown>
+      | undefined;
+    if (!order) throw new Error('Không tìm thấy hóa đơn gốc.');
+    if (order.status === 'cancelled') throw new Error('Hóa đơn gốc đã bị hủy.');
+
     const retCode = generateCode(db, 'TH', 'returns');
     const warehouseId = Number(order.warehouse_id);
     const customerId = order.customer_id ? Number(order.customer_id) : null;
@@ -1311,19 +1303,25 @@ export function processReturnOrder(
       note: string;
     }> = [];
 
+    // One invoice line may be split across several stock conditions.
+    const requestedByLine = new Map<number, number>();
     for (const reqItem of input.items) {
-      if (reqItem.quantity <= 0) continue;
+      if (!Number.isSafeInteger(reqItem.quantity) || reqItem.quantity <= 0) {
+        throw new Error('Số lượng trả phải là số nguyên dương.');
+      }
       const oi = db
         .prepare('SELECT * FROM sales_order_items WHERE id = ? AND order_id = ?')
         .get(reqItem.orderItemId, input.originalOrderId) as Record<string, unknown> | undefined;
       if (!oi) throw new Error(`Không tìm thấy sản phẩm dòng ID=${reqItem.orderItemId} trong hóa đơn gốc.`);
 
       const returnable = Number(oi.qty_delivered) - Number(oi.qty_returned);
-      if (reqItem.quantity > returnable) {
+      const requested = (requestedByLine.get(reqItem.orderItemId) ?? 0) + reqItem.quantity;
+      if (requested > returnable) {
         throw new Error(
           `Sản phẩm "${oi.product_name}" chỉ có thể trả tối đa ${returnable} (đã giao ${oi.qty_delivered}, đã trả trước đó ${oi.qty_returned}).`
         );
       }
+      requestedByLine.set(reqItem.orderItemId, requested);
       const unitRefund = Number(oi.net_unit_price);
       const lineRefund = unitRefund * reqItem.quantity;
       totalReturnValue += lineRefund;
@@ -1341,16 +1339,12 @@ export function processReturnOrder(
       throw new Error('Vui lòng chọn ít nhất một sản phẩm để đổi/trả.');
     }
 
-    const debtReduced =
-      input.refundMethod === 'reduce_debt'
-        ? Math.min(totalReturnValue, Number(order.debt_amount))
-        : 0;
-    const cashOrBankRefund =
-      input.refundMethod === 'cash' || input.refundMethod === 'bank_qr'
-        ? totalReturnValue
-        : input.refundMethod === 'reduce_debt'
-          ? Math.max(0, totalReturnValue - debtReduced)
-          : 0;
+    const { debtReduced, cashOrBankRefund } = calculateReturnSettlement(
+      totalReturnValue, Number(order.debt_amount), input.refundMethod
+    );
+
+    // A debt credit can still pay out cash when the return exceeds the balance.
+    const approvedBy = cashOrBankRefund > 0 ? requireRefundApproval(ctx, user, input.managerApproval) : null;
 
     const retInsert = db
       .prepare(

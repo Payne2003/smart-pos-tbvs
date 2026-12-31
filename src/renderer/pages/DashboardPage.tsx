@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import * as echarts from 'echarts';
+import * as echarts from 'echarts/core';
+import type { EChartsOption } from 'echarts';
+import { BarChart, LineChart, PieChart } from 'echarts/charts';
+import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components';
+import { CanvasRenderer } from 'echarts/renderers';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -51,7 +55,9 @@ interface DashboardData {
   };
 }
 
-const EChartBox: React.FC<{ option: echarts.EChartsOption; height?: number }> = ({ option, height = 270 }) => {
+echarts.use([BarChart, LineChart, PieChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer]);
+
+const EChartBox: React.FC<{ option: EChartsOption; height?: number }> = ({ option, height = 270 }) => {
   const ref = useRef<HTMLDivElement>(null);
   const instRef = useRef<echarts.ECharts | null>(null);
   const reducedMotion = useAppStore((s) => s.settings?.reduced_motion);
@@ -209,7 +215,7 @@ export const DashboardPage: React.FC = () => {
   ];
 
   // Chart options (all live SQLite data)
-  const revenueCompareOption: echarts.EChartsOption = {
+  const revenueCompareOption: EChartsOption = {
     tooltip: { trigger: 'axis' },
     legend: { bottom: 0, textStyle: { color: axisColor } },
     grid: { top: 20, left: 65, right: 20, bottom: 42 },
@@ -243,7 +249,7 @@ export const DashboardPage: React.FC = () => {
     ],
   };
 
-  const monthlyProfitOption: echarts.EChartsOption = {
+  const monthlyProfitOption: EChartsOption = {
     tooltip: { trigger: 'axis' },
     legend: { bottom: 0, textStyle: { color: axisColor } },
     grid: { top: 20, left: 65, right: 20, bottom: 42 },
@@ -263,7 +269,7 @@ export const DashboardPage: React.FC = () => {
     ],
   };
 
-  const topProductsOption: echarts.EChartsOption = {
+  const topProductsOption: EChartsOption = {
     tooltip: { trigger: 'axis' },
     grid: { top: 10, left: 130, right: 24, bottom: 24 },
     xAxis: { type: 'value', axisLabel: { color: axisColor, formatter: (v: number) => `${Math.round(v / 1_000_000)}tr` }, splitLine: { lineStyle: { color: gridColor } } },
@@ -276,7 +282,7 @@ export const DashboardPage: React.FC = () => {
     series: [{ type: 'bar', data: (c?.topProducts || []).slice(0, 7).map((p) => p.revenue), itemStyle: { color: '#0866E8', borderRadius: [0, 6, 6, 0] } }],
   };
 
-  const brandOption: echarts.EChartsOption = {
+  const brandOption: EChartsOption = {
     tooltip: { trigger: 'item', formatter: '{b}: {c} ₫ ({d}%)' },
     series: [
       {
@@ -288,7 +294,7 @@ export const DashboardPage: React.FC = () => {
     ],
   };
 
-  const staffOption: echarts.EChartsOption = {
+  const staffOption: EChartsOption = {
     tooltip: { trigger: 'axis' },
     grid: { top: 14, left: 110, right: 24, bottom: 24 },
     xAxis: { type: 'value', axisLabel: { color: axisColor, formatter: (v: number) => `${Math.round(v / 1_000_000)}tr` }, splitLine: { lineStyle: { color: gridColor } } },
@@ -296,7 +302,7 @@ export const DashboardPage: React.FC = () => {
     series: [{ type: 'bar', data: (c?.revenueByStaff || []).map((s) => s.revenue), itemStyle: { color: '#0849B5', borderRadius: [0, 6, 6, 0] } }],
   };
 
-  const paymentMixOption: echarts.EChartsOption = {
+  const paymentMixOption: EChartsOption = {
     tooltip: { trigger: 'item', formatter: '{b}: {c} ₫ ({d}%)' },
     legend: { bottom: 0, textStyle: { color: axisColor } },
     series: [
@@ -310,7 +316,7 @@ export const DashboardPage: React.FC = () => {
     ],
   };
 
-  const agingOption: echarts.EChartsOption = {
+  const agingOption: EChartsOption = {
     tooltip: { trigger: 'axis' },
     grid: { top: 16, left: 65, right: 20, bottom: 32 },
     xAxis: { type: 'category', data: (c?.agingBuckets || []).map((a) => a.bucket), axisLabel: { color: axisColor, fontSize: 11 } },

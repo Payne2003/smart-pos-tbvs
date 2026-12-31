@@ -27,7 +27,7 @@ export const ReportsPage: React.FC = () => {
   });
   const { data: staffList = [] } = useQuery({
     queryKey: ['report-staff-list'],
-    queryFn: () => api.get<Array<{ id: number; full_name: string }>>('/api/users'),
+    queryFn: () => api.get<Array<{ id: number; full_name: string }>>('/api/staff/users'),
     enabled: hasPermission('staff.view'),
   });
 

@@ -15,8 +15,9 @@ import {
 } from 'lucide-react';
 import { api } from '@renderer/lib/api';
 import { useAppStore } from '@renderer/store/appStore';
-import { Badge, Button, Card, Input, Modal, Select } from '@renderer/components/ui/Primitives';
+import { Badge, Button, Card, Input, ManagerApprovalModal, Modal, Select } from '@renderer/components/ui/Primitives';
 import { buildReceiptHtml } from '@renderer/lib/print-templates';
+import { calculateReturnSettlement } from '@shared/utils/returns';
 import { formatDateTimeVN, formatVND, toIntVND } from '@shared/utils/vietnamese';
 
 interface OrderDetailRes {
@@ -48,6 +49,8 @@ export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ 
 
   // Return modal
   const [returnOpen, setReturnOpen] = useState(false);
+  const [approvalOpen, setApprovalOpen] = useState(false);
+  const [returnPending, setReturnPending] = useState(false);
   const [retQtys, setRetQtys] = useState<Record<number, number>>({});
   const [retConds, setRetConds] = useState<Record<number, 'sellable' | 'defective' | 'inspection'>>({});
   const [retMethod, setRetMethod] = useState<'cash' | 'bank_qr' | 'reduce_debt'>('cash');
@@ -163,6 +166,40 @@ export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ 
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ['sales-list'] });
     void refetchDetail();
+  };
+
+  const returnValue = detail?.items.reduce(
+    (sum, item) => sum + Number(item.net_unit_price) * (retQtys[Number(item.id)] ?? 0), 0
+  ) ?? 0;
+  const { debtReduced: debtCredit, cashOrBankRefund: refund } = calculateReturnSettlement(
+    returnValue, Number(detail?.order.debt_amount ?? 0), retMethod
+  );
+  const needsApproval = refund > 0 && !hasPermission('returns.approve_refund');
+
+  const submitReturn = async (approval?: { username: string; secret: string; reason: string }) => {
+    if (!detail || returnPending) return;
+    setApprovalOpen(false);
+    setReturnPending(true);
+    try {
+      const items = Object.entries(retQtys)
+        .filter(([, q]) => q > 0)
+        .map(([id, quantity]) => ({ orderItemId: Number(id), quantity, condition: retConds[Number(id)] || 'sellable' }));
+      await api.post('/api/returns', {
+        originalOrderId: Number(detail.order.id),
+        returnType: 'return',
+        refundMethod: retMethod,
+        reason: approval ? retReason.trim() + ' — Duyệt: ' + approval.reason : retReason.trim(),
+        managerApproval: approval && { username: approval.username, secret: approval.secret },
+        items,
+      });
+      setReturnOpen(false);
+      refresh();
+      addToast({ type: 'success', title: 'Đã xử lý trả hàng & nhập lại đúng phân khu kho' });
+    } catch (err) {
+      addToast({ type: 'error', title: 'Lỗi trả hàng', message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setReturnPending(false);
+    }
   };
 
   return (
@@ -559,7 +596,7 @@ export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ 
       </Modal>
 
       {/* RETURN MODAL */}
-      <Modal open={returnOpen} onClose={() => setReturnOpen(false)} title="Lập phiếu trả hàng theo hóa đơn gốc" size="md">
+      <Modal open={returnOpen && !approvalOpen} onClose={() => !returnPending && setReturnOpen(false)} title="Lập phiếu trả hàng theo hóa đơn gốc" size="md">
         {detail && (
           <div className="space-y-4 text-xs">
             <div className="border border-border rounded-lg divide-y divide-border">
@@ -610,37 +647,37 @@ export const OrdersInvoicesPage: React.FC<{ mode: 'orders' | 'invoices' }> = ({ 
               </div>
             </div>
 
+            <div className="font-semibold">
+              Giảm nợ {formatVND(debtCredit)} · Hoàn {retMethod === 'bank_qr' ? 'chuyển khoản' : 'tiền mặt'} {formatVND(refund)}
+            </div>
             <div className="flex justify-end gap-2">
-              <Button variant="outline" onClick={() => setReturnOpen(false)}>Hủy</Button>
+              <Button variant="outline" disabled={returnPending} onClick={() => setReturnOpen(false)}>Hủy</Button>
               <Button
                 variant="primary"
-                disabled={!retReason.trim()}
-                onClick={async () => {
-                  try {
-                    const sendItems = Object.entries(retQtys)
-                      .filter(([, q]) => q > 0)
-                      .map(([id, q]) => ({ orderItemId: Number(id), quantity: q, condition: retConds[Number(id)] || 'sellable' }));
-                    await api.post('/api/returns', {
-                      originalOrderId: Number(detail.order.id),
-                      returnType: 'return',
-                      refundMethod: retMethod,
-                      reason: retReason.trim(),
-                      items: sendItems,
-                    });
-                    setReturnOpen(false);
-                    refresh();
-                    addToast({ type: 'success', title: 'Đã xử lý trả hàng & nhập lại đúng phân khu kho' });
-                  } catch (err) {
-                    addToast({ type: 'error', title: 'Lỗi trả hàng', message: err instanceof Error ? err.message : String(err) });
-                  }
-                }}
+                disabled={returnPending || retReason.trim().length < 2 || !Object.values(retQtys).some(q => q > 0)}
+                onClick={() => needsApproval ? setApprovalOpen(true) : void submitReturn()}
               >
-                Xác nhận trả hàng
+                {needsApproval ? 'Yêu cầu duyệt hoàn tiền' : 'Xác nhận trả hàng'}
               </Button>
             </div>
           </div>
         )}
       </Modal>
+
+      {approvalOpen && (
+        <ManagerApprovalModal
+          open
+          onClose={() => setApprovalOpen(false)}
+          title="Duyệt hoàn tiền trả hàng"
+          description={retReason.trim()}
+          details={[
+            { label: 'Hóa đơn', value: String(detail?.order.code) },
+            { label: 'Giảm công nợ', value: formatVND(debtCredit) },
+            { label: retMethod === 'bank_qr' ? 'Hoàn chuyển khoản' : 'Hoàn tiền mặt', value: formatVND(refund) },
+          ]}
+          onConfirm={submitReturn}
+        />
+      )}
 
       {/* VOID ORDER MODAL */}
       <Modal open={voidOpen} onClose={() => setVoidOpen(false)} title="Hủy / Đảo chứng từ đã chốt" subtitle="Hệ thống không xóa vĩnh viễn chứng từ mà lập bút toán đảo hoàn kho & công nợ." size="sm">

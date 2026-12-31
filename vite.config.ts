@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react';
 import path from 'node:path';
 
 export default defineConfig({
+  define: { __APP_VERSION__: JSON.stringify(process.env.npm_package_version) },
   plugins: [react()],
   base: './',
   root: '.',
@@ -21,7 +22,7 @@ export default defineConfig({
       output: {
         manualChunks: {
           vendor: ['react', 'react-dom', 'zustand', '@tanstack/react-query', '@tanstack/react-table', '@tanstack/react-virtual'],
-          charts: ['echarts'],
+          graphics: ['zrender'],
           motion: ['motion'],
           xlsx: ['xlsx'],
         },
